@@ -180,7 +180,8 @@ it on `10.0.2.0/24`: its DHCP server gives the firmware `10.0.2.15` (mask
 ping and is the firmware's DNS server. `-p` works the same way in this role:
 host connections reach the firmware from `10.0.2.2`. The firmware has no
 internet access unless `--wifi-internet` is given (see below): without it
-traffic beyond the LAN is dropped, and DNS queries get no answer.
+traffic beyond the LAN is dropped, and DNS queries get NXDOMAIN (but see
+`--dns` and `--reverse` below).
 
 ```
 build/bkemu BK7252 --load ... --wifi-ap TESTNET --wifi-password 12345678 --wifi-internet -p 18080:80
@@ -226,6 +227,35 @@ switching. `--log-level net.ap=debug`, `--log-level net.router=debug` and
 `--log-level net.nat=debug` show the access point's, the router's and the NAT's
 messages.
 
+### DNS overrides and host servers
+
+With `--wifi-ap` the router logs every DNS query of the firmware at info
+(logger `net.router`): `DNS query v720.naxclow.com A -> 10.0.2.2 (override)`,
+`... -> relayed` or `... -> NXDOMAIN (no internet)`. Queries to port 53 of any
+address, not only the gateway, are handled, so a resolver address built into
+the firmware works too. Without `--wifi-internet` a name the router does not
+know gets NXDOMAIN at once, and the first connection, datagram or ping to each
+outside address is logged as dropped (`firmware connects to
+203.0.113.10:443 (tcp): dropped, no internet`); a connection to a gateway port
+nothing serves is logged once per port as refused.
+
+`--dns NAME=IP` (repeatable) answers queries for NAME, in any case, with the
+IPv4 address IP; `--dns '*=IP'` answers every other name. Other record types of
+such a name get an empty answer. It works with or without `--wifi-internet`.
+
+`--reverse [tcp:|udp:]GUEST_PORT:HOST_IP:HOST_PORT` (repeatable; TCP by
+default) is the reverse of `-p`: the firmware's connections (or datagrams) to
+the gateway `10.0.2.2:GUEST_PORT` are made again from a socket of the emulator
+to HOST_IP:HOST_PORT, the host's loopback included, with or without
+`--wifi-internet`. Together they let a server on the host play the firmware's
+cloud, without the firmware reaching the real one:
+
+```
+build/bkemu BK7252_4M --load bootloader:dump.bin --uart2 stdio \
+  --wifi-ap sandbox --wifi-password 77100000 --wifi-channel 6 \
+  --dns '*=10.0.2.2' --reverse 80:127.0.0.1:8080 --reverse 1883:127.0.0.1:1883
+```
+
 ### Capturing the WiFi traffic
 
 `--pcap FILE` (with `--wifi-ap`, `--ssid` or `-p`) records the 802.11 frames
@@ -263,6 +293,148 @@ status 0. Firmware often does this when a battery check reads low; the SAR ADC
 has no analog input, so its profile parameter `sample` stands for the battery.
 Its value, 3200, was found by trial: with it the vendor camera firmware (built
 from the vendor SDK) does not go into deep sleep at start.
+
+### Stopping and looking at the machine
+
+A run ends at the first stop condition that comes true, and the stop report on
+stderr then starts with the condition (`stopped: breakpoint at 0x00010000`):
+
+- `--break ADDR` (or `--stop-at ADDR`, repeatable) stops before the instruction at
+  ADDR runs; bit 0, the Thumb bit, is ignored.
+- `--stop-after-ms N` stops when N ms of device time have passed.
+- `--stop-on-uart [NAME=]TEXT` (repeatable) stops once the firmware has written
+  the last byte of TEXT to the UART module NAME, or to any UART. The stop comes a
+  few instructions after that write, at the next branch at the latest: stopping
+  in the middle of the write would make it happen twice when the program goes on.
+  The host may not have the last bytes yet.
+
+`--show-mem ADDR:LEN` (repeatable, up to 1 MiB) adds a hex dump of RAM or of the
+flash window to the stop report. Peripheral registers are not read, since
+reading some of them has effects.
+
+`--dump REGION:FILE` (repeatable) writes a part of the machine to FILE when the
+run ends: a RAM region of the profile by name (`RAM1`, `TCM`), a flash module by
+name (`FLASH`: the physical contents with the CRC bytes, like the `_crc.bin`
+files) or `FLASH.logical`: the data bytes of every block without the CRC,
+decrypted, as the CPU sees them through the flash window, for the whole flash.
+Physical offset P is logical offset `P / 34 * 32 + P % 34`. `--dump
+ADDR:LEN:FILE` writes LEN bytes of RAM or of the flash window from ADDR.
+
+```
+build/bkemu BK7252 --load bootloader:dump.bin --uart2 stdio \
+  --stop-on-uart "App verify failed" --show-mem 0x400000:64 \
+  --dump FLASH.logical:flash.bin --dump RAM1:ram.bin
+```
+
+### Watching accesses
+
+`--watch SPEC` (repeatable) logs every access SPEC covers as a line of the logger
+`watch`, at info, with the pc and lr of the instruction that made it. SPEC is
+`ADDR[:LEN]` (LEN 4 by default), a RAM region of the profile, a module (all its
+ranges, a flash with its window) or `MODULE.RANGE` (`SCTRL.regs`, `FLASH.xip`),
+followed by `:r`, `:w` or `:rw` (default) to pick the direction. Covered are:
+
+- peripheral registers and RAM mirrors: `w4 0x0080210C UART1.regs+0x0C = 0x00000078 by pc ...`;
+- RAM, and reads of the flash window, with the logical and the physical
+  address: `r4 0x00010024 FLASH.xip logical 0x010024 physical 0x011026 = ...`;
+- bus master (DMA) accesses, a line per chunk with the bytes;
+- the commands of a flash whose registers are watched, with the physical and
+  logical address and the FIFO words a READ filled or a PP took:
+  `FLASH READ at physical 0x00FEA0 (logical 0x00EFA6), FIFO from physical 0x00FEA0: 62380000 ...`.
+  A READ fills the FIFO with the 32 physical bytes from the given address
+  rounded down to a multiple of 32, CRC bytes included.
+
+A watch on RAM or on the flash window hooks every load and store of the CPU
+(measured: a few percent slower). `--watch-stop` ends the run at the first access
+a watch logs, a few instructions after it.
+
+Example: which flash bytes a bootloader's OTA check reads before it prints
+`App verify failed`:
+
+```
+build/bkemu BK7252 --load bootloader:dump.bin --uart2 stdio --watch FLASH.regs:w \
+  --stop-on-uart "App verify failed" --dump FLASH.logical:flash.bin 2> watch.log
+grep READ watch.log
+```
+
+The `w` keeps only the commands and the register writes; drop it to see every
+word read from the FIFO as well. The READ lines then show where the bootloader
+looks for each partition's RBL header (an RT-Thread OTA bootloader reads its
+partition table and searches back from the end of each partition), and the
+logical addresses can be looked up in `flash.bin`.
+
+### Debugging with gdb
+
+`--gdb [HOST:]PORT` serves the GDB remote protocol (on 127.0.0.1 by default);
+`--gdb-wait` halts the machine at reset until a client connects. Any gdb with
+ARM support works, for example `gdb-multiarch` or `arm-none-eabi-gdb`:
+
+```
+build/bkemu BK7252 --load bootloader:dump.bin --uart2 stdio --gdb 3333 --gdb-wait
+gdb-multiarch -ex "target remote :3333"
+(gdb) break *0x9246
+(gdb) continue
+(gdb) watch *(int *)0x400010
+(gdb) monitor report
+```
+
+With `--gdb` a stop condition (`--break`, `--stop-on-uart`, `--stop-after-ms`,
+`--watch-stop`) halts the machine for the client instead of ending the run, and
+when no client is connected the machine waits for one. Ctrl-C in gdb halts it
+too. While it is halted, device time stands still. The client sees r0-r12, sp,
+lr, pc and cpsr of the current mode; it reads RAM and the flash window and
+writes RAM (peripheral registers are not read, since reading some of them has
+effects). Breakpoints are free; watchpoints (`watch`, `rwatch`, `awatch`) stop a
+few instructions after the access, at the next branch at the latest, and gdb
+reports the instruction it stopped at. A step can enter an interrupt handler
+when an interrupt is pending, as the chip would. `monitor report` prints the
+stop report, `monitor time` the device time; `kill` ends the run, `detach`
+lets it run on.
+
+### Tracing execution
+
+- `--trace-calls` logs every call (BL, BLX), return (BX lr, MOV pc, lr, POP or
+  LDM with pc, LDR pc from the stack) and exception entry, indented by the call
+  depth: `call      0x000009E0 -> 0x000015C4`. A call is seen when a translated
+  block that ends in one of these instructions is followed by a jump, so a
+  call through a computed branch (`MOV pc, rX`) is not one.
+- `--trace-pc FROM:TO` (repeatable) logs every instruction run in [FROM, TO) with
+  its opcode: `pc 0x00009246 4EFD`.
+- `--trace-file FILE` writes both to FILE instead of the logger `trace`.
+- `--hits FILE` writes, when the run ends, how many times each translated block
+  started, one `0xADDRESS COUNT` line each: a profile of where the time went.
+
+Each of them calls out of the emulated code, `--trace-calls` and `--hits` at
+every block, so the run gets slower (`--trace-calls`: about 3.5 times, measured
+on a vendor bootloader and application).
+
+```
+build/bkemu BK7252 --load bootloader:dump.bin --uart2 stdio --trace-calls \
+  --trace-file calls.txt --hits hits.txt --stop-on-uart "App verify failed"
+sort -k2 -n -r hits.txt | head
+```
+
+### Reproducible runs
+
+The emulation itself is deterministic: device time is counted in instructions,
+not taken from the host clock; the emulator runs in one thread; the TRNG is a
+counter; and the varying slice length that lets masked interrupts be taken
+comes from a fixed seed. Two runs of the same images with the same options
+therefore give the same UART output, logs, traces and memory, so their logs
+can be compared with `diff` (a unit test checks this with the images in
+`firmware/`).
+
+What comes from the host is not, and makes runs differ:
+
+- bytes typed or sent into a UART (a pty, stdio or a serial port) reach the
+  firmware at whatever device time the emulator reads them;
+- the WiFi network (`-p`, `--ssid`, `--wifi-ap`) polls the host's sockets by
+  wall-clock time, and its peers answer when they do;
+- the virtual access point draws its WPA2 keys and nonces from the host's
+  random device, unless `--seed N` gives it a seeded generator.
+
+For a run to repeat, use `--uart NAME=none` or `stdio` without typing, and no
+network options, or a network with `--seed` and no outside traffic.
 
 ### Known limitation: start the host tool after the app banner
 

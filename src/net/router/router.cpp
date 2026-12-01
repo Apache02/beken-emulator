@@ -2,6 +2,7 @@
 
 #include <format>
 
+#include "net/router/dns.h"
 #include "net/router/mac_text.h"
 #include "net/router/nat.h"
 
@@ -93,21 +94,33 @@ void Router::on_ipv4(const Ethernet &eth) {
         const bool multicast = (ip->dst >> 28) == 0xe;
         const bool loopback  = (ip->dst >> 24) == 127;
         if (lan || multicast || loopback || ip->dst == kBroadcastIp || (ip->dst >> 24) == 0) return;
-        if (nat_ && ip->protocol == kProtoUdp) {
+        if (ip->protocol == kProtoUdp) {
             auto udp = parse_udp(ip->src, ip->dst, ip->payload);
             if (!udp) return;
-            nat_->udp_out(guest_ip_, udp->src_port, ip->dst, udp->dst_port, udp->payload, now_);
+            // A resolver the firmware names itself is answered like the gateway.
+            if (udp->dst_port == Nat::kDnsPort && answer_dns(ip->dst, *udp)) return;
+            if (nat_)
+                nat_->udp_out(guest_ip_, udp->src_port, ip->dst, udp->dst_port, udp->payload, now_);
+            else
+                dropped(ip->dst, udp->dst_port, "udp");
             return;
         }
-        if (nat_ && ip->protocol == kProtoTcp) {
+        if (ip->protocol == kProtoTcp) {
             auto tcp = parse_tcp(ip->src, ip->dst, ip->payload);
             if (!tcp) return;
-            nat_->tcp_out(guest_ip_, ip->dst, *tcp, now_);
+            if (nat_)
+                nat_->tcp_out(guest_ip_, ip->dst, *tcp, now_);
+            else if (tcp->flags & kTcpSyn)
+                dropped(ip->dst, tcp->dst_port, "tcp");
             return;
         }
-        if (nat_ && ip->protocol == kProtoIcmp) {
+        if (ip->protocol == kProtoIcmp) {
             auto echo = parse_icmp_echo(ip->payload);
-            if (echo) nat_->icmp_out(guest_ip_, ip->dst, *echo, now_);
+            if (!echo) return;
+            if (nat_)
+                nat_->icmp_out(guest_ip_, ip->dst, *echo, now_);
+            else
+                dropped(ip->dst, 0, "icmp");
             return;
         }
         log_.log(Level::Debug, std::format("no route to {}, dropped", dotted(ip->dst)));
@@ -125,7 +138,18 @@ void Router::on_ipv4(const Ethernet &eth) {
             auto udp = parse_udp(ip->src, ip->dst, ip->payload);
             if (!udp) return;
             if (udp->dst_port == Nat::kDnsPort) {
-                if (nat_) nat_->dns_query(guest_ip_, udp->src_port, udp->payload, now_);
+                if (!answer_dns(config_.gateway, *udp) && nat_)
+                    nat_->dns_query(guest_ip_, udp->src_port, udp->payload, now_);
+                return;
+            }
+            if (const Reverse *r = reverse_for(true, udp->dst_port)) {
+                host_nat_->udp_to_host(guest_ip_,
+                                       udp->src_port,
+                                       config_.gateway,
+                                       udp->dst_port,
+                                       {r->host, r->host_port},
+                                       udp->payload,
+                                       now_);
                 return;
             }
             // Only the forwarder's ports; the gateway is no door to the host.
@@ -151,7 +175,16 @@ void Router::on_tcp(const Ipv4 &ip) {
         flow->receive(*tcp);
         return;
     }
+    if (const Reverse *r = reverse_for(false, tcp->dst_port)) {
+        host_nat_->tcp_out(guest_ip_, config_.gateway, *tcp, now_, Nat::HostTarget{r->host, r->host_port});
+        return;
+    }
     if (tcp->flags & kTcpRst) return;
+    if ((tcp->flags & kTcpSyn) && refused_.insert(tcp->dst_port).second)
+        log_.log(Level::Info,
+                 std::format("firmware connects to the gateway {}:{} (tcp): refused, nothing listens there",
+                             dotted(config_.gateway),
+                             tcp->dst_port));
     Tcp rst{tcp->dst_port, tcp->src_port, 0, 0, kTcpRst, 0, std::nullopt, {}};
     if (tcp->flags & kTcpAck) {
         rst.seq = tcp->ack;
@@ -160,6 +193,46 @@ void Router::on_tcp(const Ipv4 &ip) {
         rst.ack = tcp->seq + uint32_t(tcp->payload.size()) + ((tcp->flags & kTcpSyn) ? 1 : 0);
     }
     send_ip(config_.gateway, kProtoTcp, build_tcp(config_.gateway, ip.src, rst));
+}
+
+const Router::Reverse *Router::reverse_for(bool udp, uint16_t port) const {
+    if (!host_nat_) return nullptr;
+    for (const Reverse &r : reverse_)
+        if (r.udp == udp && r.guest_port == port) return &r;
+    return nullptr;
+}
+
+void Router::dropped(uint32_t dst, uint16_t port, const char *protocol) {
+    if (!dropped_.emplace(protocol, dst, port).second) return;
+    if (port == 0)
+        log_.log(Level::Info, std::format("firmware reaches {} ({}): dropped, no internet", dotted(dst), protocol));
+    else
+        log_.log(Level::Info,
+                 std::format("firmware connects to {}:{} ({}): dropped, no internet", dotted(dst), port, protocol));
+}
+
+bool Router::answer_dns(uint32_t server, const Udp &udp) {
+    auto q = parse_dns_query(udp.payload);
+    if (!q) return false;
+    const std::string asked = std::format("DNS query {} {}", q->name, dns_type_name(q->type));
+    Bytes             reply;
+    if (auto address = dns_.lookup(q->name)) {
+        if (q->type == kDnsTypeA && q->cls == kDnsClassIn) {
+            log_.log(Level::Info, std::format("{} -> {} (override)", asked, dotted(*address)));
+            reply = build_dns_reply(udp.payload, *q, *address, kDnsNoError);
+        } else {
+            log_.log(Level::Info, std::format("{} -> no such record (override)", asked));
+            reply = build_dns_reply(udp.payload, *q, std::nullopt, kDnsNoError);
+        }
+    } else if (nat_) {
+        log_.log(Level::Info, std::format("{} -> relayed", asked));
+        return false;
+    } else {
+        log_.log(Level::Info, std::format("{} -> NXDOMAIN (no internet)", asked));
+        reply = build_dns_reply(udp.payload, *q, std::nullopt, kDnsNxDomain);
+    }
+    send_ip(server, kProtoUdp, build_udp(server, guest_ip_, Nat::kDnsPort, udp.src_port, reply));
+    return true;
 }
 
 void Router::on_dhcp(const Udp &udp) {

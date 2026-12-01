@@ -18,6 +18,16 @@
 
 namespace bk {
 
+// A command of the flash controller's command interface: its opcode and name
+// (READ, PP, SE, ...), the physical address it was given and, for READ and PP,
+// the FIFO words.
+struct FlashCommand {
+    uint32_t              opcode;
+    std::string           name;
+    uint32_t              addr;
+    std::vector<uint32_t> words;
+};
+
 // SPI flash controller with an execute-in-place window.
 //
 // The physical store is a sequence of 34-byte blocks: 32 data bytes followed by
@@ -89,6 +99,11 @@ class Flash : public Module, public XipMemory {
 
     // Physical contents, CRC bytes included.
     std::vector<uint8_t> raw() const { return {raw_.begin(), raw_.end()}; }
+    // Logical contents: the data bytes of every block (32 of each 34), past
+    // the XIP window too, decrypted as the window would show them. Blocks
+    // whose CRC does not match are given as they are; through the window they
+    // could not be read.
+    std::vector<uint8_t> logical() const;
 
     // Keeps the physical contents in the file `path` from now on: every load,
     // program and erase is written to it at once. A new file is created with
@@ -106,7 +121,13 @@ class Flash : public Module, public XipMemory {
     // Where the key of the XIP cipher comes from: asked now and at every
     // reset, as the chip takes it from the eFuse when it starts. Without a
     // source the key is blank and the cipher off.
-    void               set_key_source(std::function<FlashKey()> source);
+    void set_key_source(std::function<FlashKey()> source);
+    // Called after every command started through the `operate` register, with
+    // the read FIFO it filled (READ) or the write FIFO it took (PP); empty
+    // removes it.
+    void observe_commands(std::function<void(const FlashCommand &)> observer) {
+        command_observer_ = std::move(observer);
+    }
     const FlashCipher &cipher() const { return cipher_; }
 
   private:
@@ -123,6 +144,7 @@ class Flash : public Module, public XipMemory {
     void latch_key();
 
     void run(uint32_t opcode, uint32_t addr, bool wp);
+    void execute(uint32_t opcode, uint32_t addr, bool wp);
     void write_command(uint32_t opcode, uint32_t addr, bool wp);
     void program(uint32_t addr);
     void erase(uint32_t opcode, uint32_t addr);
@@ -136,10 +158,11 @@ class Flash : public Module, public XipMemory {
     std::unique_ptr<MappedFile> file_;
     std::span<uint8_t>          raw_; // the store: memory_ or the mounted file
     // Cached CRC verdict per block: unknown until first checked.
-    std::vector<std::optional<bool>> verdicts_;
-    std::optional<uint32_t>          last_alert_block_;
-    std::function<FlashKey()>        key_source_;
-    FlashCipher                      cipher_;
+    std::vector<std::optional<bool>>          verdicts_;
+    std::optional<uint32_t>                   last_alert_block_;
+    std::function<FlashKey()>                 key_source_;
+    std::function<void(const FlashCommand &)> command_observer_;
+    FlashCipher                               cipher_;
 
     Options                      options_;
     std::map<uint32_t, uint32_t> words_; // the plain controller words

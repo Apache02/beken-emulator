@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -33,6 +34,18 @@ struct MemRegion {
 struct RangeInfo {
     std::string module, range;
     uint32_t    base, size;
+};
+
+// An access the bus dispatches: a CPU access to a module range or a RAM
+// mirror (`value` is what was read or written, `size` its width), or a chunk
+// of a bus master (DMA) access (`master`, the data in `bytes`).
+struct BusAccess {
+    uint32_t                 addr;
+    unsigned                 size;
+    uint32_t                 value;
+    bool                     write;
+    bool                     master;
+    std::span<const uint8_t> bytes;
 };
 
 // Connects the CPU to memory and devices.
@@ -86,6 +99,14 @@ class Bus {
     // page; anything else throws BusError. The reference stays valid for the
     // lifetime of the bus.
     BusMemory &memory() { return master_; }
+
+    // Called with every access the bus dispatches (see BusAccess), after it
+    // completed; CPU accesses to RAM and to the flash window go straight to
+    // Unicorn and are not seen here. Empty removes it.
+    void observe(std::function<void(const BusAccess &)> observer) { observer_ = std::move(observer); }
+    // How many flash window pages have been mapped on demand so far. Unicorn
+    // reports the access that maps a page to read hooks twice.
+    uint64_t demand_maps() const { return demand_maps_; }
 
   private:
     class Master final : public BusMemory {
@@ -176,22 +197,24 @@ class Bus {
     void    map_outside(const std::vector<const Entry *> &entries);
     bool    in_window(uint32_t base, uint64_t end) const;
 
-    Cpu                                  &cpu_;
-    Logger                               &log_;
-    Master                                master_{*this};
-    std::vector<MemRegion>                regions_;
-    std::deque<Entry>                     entries_; // claim order; stable addresses for slots_
-    std::vector<Slot>                     slots_;   // sorted by base
-    std::vector<std::unique_ptr<Demand>>  demands_;
-    std::vector<std::unique_ptr<MmioMap>> mmio_maps_;
-    std::vector<std::unique_ptr<Mirror>>  mirrors_;
-    std::unordered_set<uint64_t>          mirror_warned_; // instruction or bus master page, and direction
-    std::set<uint32_t>                    mmio_pages_;    // pages mapped as MMIO outside the window
-    bool                                  window_set_ = false;
-    uint32_t                              win_base_ = 0, win_size_ = 0;
-    std::vector<uc_hook>                  hooks_;
-    std::unordered_set<uint32_t>          unclaimed_read_, unclaimed_write_;
-    std::unordered_set<uint32_t>          bad_fetch_pages_, bad_access_pages_, noexec_pages_;
+    Cpu                                   &cpu_;
+    Logger                                &log_;
+    Master                                 master_{*this};
+    std::vector<MemRegion>                 regions_;
+    std::deque<Entry>                      entries_; // claim order; stable addresses for slots_
+    std::vector<Slot>                      slots_;   // sorted by base
+    std::vector<std::unique_ptr<Demand>>   demands_;
+    std::vector<std::unique_ptr<MmioMap>>  mmio_maps_;
+    std::vector<std::unique_ptr<Mirror>>   mirrors_;
+    std::unordered_set<uint64_t>           mirror_warned_; // instruction or bus master page, and direction
+    std::set<uint32_t>                     mmio_pages_;    // pages mapped as MMIO outside the window
+    bool                                   window_set_ = false;
+    uint32_t                               win_base_ = 0, win_size_ = 0;
+    std::vector<uc_hook>                   hooks_;
+    std::function<void(const BusAccess &)> observer_;
+    uint64_t                               demand_maps_ = 0;
+    std::unordered_set<uint32_t>           unclaimed_read_, unclaimed_write_;
+    std::unordered_set<uint32_t>           bad_fetch_pages_, bad_access_pages_, noexec_pages_;
 };
 
 } // namespace bk

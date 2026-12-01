@@ -37,6 +37,12 @@ enum Opcode : uint32_t {
 
 const char *opcode_name(uint32_t op) {
     switch (op) {
+        case kRdid: return "RDID";
+        case kRead: return "READ";
+        case kRdsr: return "RDSR";
+        case kRdsr2: return "RDSR2";
+        case kWren: return "WREN";
+        case kWrdi: return "WRDI";
         case kWrsr: return "WRSR";
         case kWrsr2: return "WRSR2";
         case kPp: return "PP";
@@ -186,6 +192,19 @@ void Flash::write(const std::string &range, uint32_t offset, uint32_t, uint32_t 
 }
 
 void Flash::run(uint32_t opcode, uint32_t addr, bool wp) {
+    if (command_observer_) {
+        // The words a page program takes, before the command uses them.
+        FlashCommand c{opcode, opcode_name(opcode), addr, {}};
+        if (opcode == kPp) c.words.assign(write_fifo_.begin(), write_fifo_.end());
+        execute(opcode, addr, wp);
+        if (opcode == kRead) c.words.assign(read_fifo_.begin(), read_fifo_.end());
+        command_observer_(c);
+        return;
+    }
+    execute(opcode, addr, wp);
+}
+
+void Flash::execute(uint32_t opcode, uint32_t addr, bool wp) {
     switch (opcode) {
         case kRdid: break;
         case kRead: {
@@ -313,6 +332,20 @@ void Flash::touched(uint32_t start, uint32_t end) {
     uint64_t lo = static_cast<uint64_t>(first) * kBlockData;
     uint64_t hi = std::min<uint64_t>(static_cast<uint64_t>(last + 1) * kBlockData, window_);
     if (xip_invalidate && lo < hi) xip_invalidate(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo));
+}
+
+std::vector<uint8_t> Flash::logical() const {
+    std::vector<uint8_t> out(static_cast<size_t>(blocks_) * kBlockData);
+    for (uint32_t n = 0; n < blocks_; ++n)
+        std::copy_n(raw_.begin() + static_cast<std::ptrdiff_t>(n) * kBlockRaw,
+                    kBlockData,
+                    out.begin() + static_cast<std::ptrdiff_t>(n) * kBlockData);
+    if (!cipher_.bypass())
+        for (uint32_t w = 0; w < out.size(); w += 4) {
+            const uint32_t mask = cipher_.mask(w);
+            for (uint32_t b = 0; b < 4; ++b) out[w + b] ^= static_cast<uint8_t>(mask >> (8 * b));
+        }
+    return out;
 }
 
 Page Flash::xip_page(uint32_t page_offset) {

@@ -4,12 +4,16 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
+#include <string>
+#include <tuple>
 #include <vector>
 
 #include "core/log.h"
 #include "net/guest_link.h"
 #include "net/packets.h"
+#include "net/router/dns.h"
 #include "net/tcp_flow.h"
 
 namespace bk {
@@ -28,8 +32,10 @@ class Nat;
 // sees it: a gateway that answers ARP and ping, a DHCP server that leases the
 // one guest address, and a GuestLink so the port forwarder can reach the
 // firmware from the gateway address. Unicast UDP and TCP beyond the LAN and DNS
-// to the gateway are for the NAT; without one they are dropped. Time is passed into
-// every call, as in Stack.
+// to the gateway are for the NAT; without one they are dropped, and DNS
+// queries get NXDOMAIN. Listed names are answered by the router itself and
+// listed gateway ports reach host addresses (set_dns, set_reverse). Time is
+// passed into every call, as in Stack.
 class Router : public GuestLink {
   public:
     using Mac    = packets::Mac;
@@ -42,8 +48,32 @@ class Router : public GuestLink {
     Router(const Router &)            = delete;
     Router &operator=(const Router &) = delete;
 
-    // Null: off-LAN traffic is dropped.
-    void                    set_nat(Nat *nat) { nat_ = nat; }
+    // A port of the gateway whose traffic goes to a host address (`--reverse`).
+    struct Reverse {
+        bool     udp;
+        uint16_t guest_port;
+        uint32_t host;
+        uint16_t host_port;
+    };
+
+    // The NAT for traffic beyond the LAN and DNS relaying (the internet). Null:
+    // off-LAN traffic is dropped, and the first datagram, connection or ping
+    // to each destination is logged at info.
+    void set_nat(Nat *nat) { nat_ = nat; }
+    // DNS queries (to the gateway or to any address, on UDP port 53) are
+    // logged at info and answered: from `dns` for a name it lists (an A
+    // record, or no record for another type), relayed by the NAT otherwise,
+    // or NXDOMAIN without a NAT. A query that cannot be parsed is relayed or
+    // dropped as before.
+    void set_dns(DnsOverrides dns) { dns_ = std::move(dns); }
+    // TCP and UDP to the listed gateway ports go through `nat` to the host
+    // addresses, with or without the internet. A TCP connection to another
+    // gateway port that the forwarder does not serve is reset and logged once
+    // per port.
+    void set_reverse(Nat *nat, std::vector<Reverse> reverse) {
+        host_nat_ = nat;
+        reverse_  = std::move(reverse);
+    }
     void                    receive(std::span<const uint8_t> frame, uint64_t now_ns);
     void                    tick(uint64_t now_ns);
     std::optional<uint64_t> next_event_ns() const;
@@ -85,13 +115,25 @@ class Router : public GuestLink {
     void on_tcp(const packets::Ipv4 &ip);
     void send_dhcp(uint8_t type, const packets::Dhcp &request, uint32_t yiaddr);
     bool reachable() const { return guest_ip_ != 0 && guest_mac_.has_value(); }
+    // Answers a DNS query sent to `server` itself (see set_dns); false when it
+    // is for the NAT to relay or not a query.
+    bool           answer_dns(uint32_t server, const packets::Udp &udp);
+    const Reverse *reverse_for(bool udp, uint16_t port) const;
+    // Logs the first datagram, connection or ping to `dst`:`port` with no NAT.
+    void dropped(uint32_t dst, uint16_t port, const char *protocol);
     bool is_free(uint16_t port) const;
 
-    RouterConfig config_;
-    Output       output_;
-    Logger      &log_;
-    Nat         *nat_ = nullptr;
-    Link         link_{*this};
+    RouterConfig         config_;
+    Output               output_;
+    Logger              &log_;
+    Nat                 *nat_ = nullptr;
+    DnsOverrides         dns_;
+    Nat                 *host_nat_ = nullptr;
+    std::vector<Reverse> reverse_;
+    // Destinations already logged as dropped, and refused gateway ports.
+    std::set<std::tuple<std::string, uint32_t, uint16_t>> dropped_;
+    std::set<uint16_t>                                    refused_;
+    Link                                                  link_{*this};
     // The time of the latest call, for the TCP flows.
     uint64_t now_ = 0;
 

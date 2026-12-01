@@ -308,6 +308,24 @@ TEST_CASE("run_forever runs until asked to stop or stopped") {
     CHECK(m.scheduler().now_ns() == 50000);
 }
 
+TEST_CASE("a pause ends run_forever, the slice counts whole and the next step goes on") {
+    World   w;
+    Profile p = chip();
+    p.modules = {probe("P")};
+    Machine m(p, with_probe(w));
+    spin(m);
+    m.cpu().add_breakpoint(0);
+    m.scheduler().run_forever([] { return false; });
+    CHECK(m.scheduler().paused());
+    CHECK_FALSE(m.scheduler().stopped());
+    CHECK(m.scheduler().now_ns() == 10000);
+    CHECK(w.log == std::vector<std::string>{"P@10000"});
+    m.cpu().remove_breakpoint(0);
+    CHECK(m.scheduler().step());
+    CHECK_FALSE(m.scheduler().paused());
+    CHECK(m.scheduler().now_ns() == 20000);
+}
+
 TEST_CASE("scheduler rejects zero insns_per_us") {
     Cpu cpu;
     CHECK_THROWS_AS(Scheduler(cpu, 0), std::invalid_argument);

@@ -74,6 +74,12 @@ class Machine {
     Scheduler &scheduler() { return scheduler_; }
     // The module named `name`, or nullptr.
     Module *module(const std::string &name);
+    // Every module, in profile order.
+    std::vector<Module *> modules() const {
+        std::vector<Module *> out;
+        for (const auto &m : modules_) out.push_back(m.get());
+        return out;
+    }
     // The profile's load target names, as given.
     const std::map<std::string, AliasSpec> &aliases() const { return aliases_; }
 

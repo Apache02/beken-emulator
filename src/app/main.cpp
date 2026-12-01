@@ -3,12 +3,17 @@
 // to a host endpoint and runs until stopped.
 
 #include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <random>
+#include <span>
 #include <string>
 #include <system_error>
 #include <unistd.h>
@@ -22,6 +27,9 @@
 #include "core/log.h"
 #include "core/machine.h"
 #include "core/profile_loader.h"
+#include "debug/debugger.h"
+#include "debug/gdb.h"
+#include "debug/tracer.h"
 #include "i2c/catalog.h"
 #include "net/network.h"
 #include "net/pcap.h"
@@ -89,6 +97,95 @@ void mount_flash(bk::Machine &machine, const bk::Profile &profile, const std::st
     }
     if (flash->mounted()) throw std::invalid_argument("--flash-mount given twice for " + flash->name());
     flash->mount(file);
+}
+
+// The random source of the virtual access point: a generator seeded with
+// `seed`, so that runs repeat, or the default (std::random_device) without one.
+bk::Authenticator::Random seeded_random(std::optional<uint64_t> seed) {
+    if (!seed) return {};
+    auto engine = std::make_shared<std::mt19937_64>(*seed);
+    return [engine](std::span<uint8_t> out) {
+        for (uint8_t &b : out) b = static_cast<uint8_t>((*engine)());
+    };
+}
+
+// Runs the machine with a GDB server. A stop condition, a breakpoint or a
+// client's interrupt halts it and hands it to the client; a halt with no client
+// connected waits for one. Returns when the program ends (`ended`, or the CPU
+// stopped), a signal comes while halted or the client kills the run.
+void run_under_gdb(bk::Machine                 &machine,
+                   const bk::Profile           &profile,
+                   bk::Debugger                &debugger,
+                   const bk::GdbAddress        &address,
+                   bool                         wait,
+                   const std::function<bool()> &ended) {
+    using Stop = bk::GdbSession::Stop;
+    bk::GdbServer server(address.host, address.port);
+    std::cout << "gdb: listening on " << address.host << ":" << server.port() << std::endl;
+    bk::GdbSession session(machine, debugger, [&] { return bk::stop_report(profile, machine); });
+    bk::Scheduler &scheduler = machine.scheduler();
+
+    // Halted: the client gets the machine. `told` when the client already has
+    // the stop reply or will ask for it with `?` (it has just connected).
+    bool halted = wait, told = true;
+    if (wait) {
+        std::cout << "gdb: waiting for a client" << std::endl;
+        session.stop_reply(Stop::Start);
+    }
+    for (;;) {
+        if (halted) {
+            if (!server.connected()) {
+                if (!wait) std::cout << "gdb: halted, waiting for a client" << std::endl;
+                if (!server.accept_client()) return; // a signal
+                told = true;
+            }
+            if (!told) server.send(session.last_reply());
+            told                       = false;
+            wait                       = false;
+            bk::GdbSession::Action act = server.serve(session);
+            if (g_stop || act == bk::GdbSession::Action::Kill) return;
+            debugger.resume();
+            if (act == bk::GdbSession::Action::Step) {
+                scheduler.step(1);
+                if (scheduler.stopped() || ended()) {
+                    server.send(session.stop_reply(Stop::Exited));
+                    return;
+                }
+                server.send(session.stop_reply(Stop::Step));
+                told = true;
+                continue;
+            }
+            halted = false; // Continue, or Detach: run on
+        }
+
+        bool     interrupted = false, attached = false;
+        unsigned slices = 0;
+        scheduler.run_forever([&] {
+            if (ended() || debugger.should_stop()) return true;
+            // A socket poll every 16 slices.
+            if (++slices % 16) return false;
+            const bool had = server.connected();
+            if (!server.poll()) return false;
+            (had ? interrupted : attached) = true;
+            return true;
+        });
+        if (ended() || scheduler.stopped()) {
+            server.send(session.stop_reply(Stop::Exited));
+            return;
+        }
+        halted = true;
+        if (attached) {
+            // The client asks for the stop reply itself.
+            session.stop_reply(Stop::Start);
+            told = true;
+        } else if (interrupted) {
+            session.stop_reply(Stop::Interrupt);
+        } else {
+            // A client learns why from the stop reply.
+            if (!server.connected()) std::cerr << "stopped: " << debugger.reason() << std::endl;
+            session.stop_reply(Stop::Condition);
+        }
+    }
 }
 
 int run(int argc, char **argv) {
@@ -166,8 +263,20 @@ int run(int argc, char **argv) {
                                                                  bk::Network::steady_wall_ns,
                                                                  bk::host_resolver(),
                                                                  bk::Nat::kDnsPort,
-                                                                 options.wifi_internet);
-            air            = router_network.get();
+                                                                 options.wifi_internet,
+                                                                 seeded_random(options.seed));
+            bk::DnsOverrides dns;
+            for (const auto &[name, ip] : options.dns) dns.add(name, ip);
+            router_network->set_dns(std::move(dns));
+            std::vector<bk::Router::Reverse> reverse;
+            for (const bk::CliOptions::Reverse &r : options.reverse) {
+                reverse.push_back({r.udp, r.guest_port, r.host, r.host_port});
+                std::cout << (r.udp ? "udp" : "tcp") << " guest -> 10.0.2.2:" << r.guest_port << " -> "
+                          << (r.host >> 24) << '.' << (r.host >> 16 & 255) << '.' << (r.host >> 8 & 255) << '.'
+                          << (r.host & 255) << ':' << r.host_port << std::endl;
+            }
+            router_network->set_reverse(std::move(reverse));
+            air = router_network.get();
             for (const bk::Publish &p : router_network->addresses()) std::cout << bk::describe(p) << std::endl;
         } else {
             network = std::make_unique<bk::Network>(options.publish, bk::Network::kDefaultMac, options.ssid);
@@ -213,8 +322,29 @@ int run(int argc, char **argv) {
     machine.cpu().reset(0);
     // The chip powers down in deep sleep and only a wake-up brings it back,
     // which is not emulated: the run ends there.
-    auto *sctrl = dynamic_cast<bk::Sctrl *>(machine.module("SCTRL"));
-    machine.scheduler().run_forever([sctrl] { return g_stop != 0 || (sctrl && sctrl->deep_sleep()); });
+    auto        *sctrl = dynamic_cast<bk::Sctrl *>(machine.module("SCTRL"));
+    bk::Debugger debugger(machine);
+    for (uint32_t addr : options.breakpoints) debugger.add_breakpoint(addr);
+    if (options.stop_after_ms) debugger.stop_after_ns(*options.stop_after_ms * 1'000'000);
+    for (const auto &[uart, text] : options.stop_on_uart) debugger.stop_on_uart(uart, text);
+    // A bad region name is better reported now than after a long run.
+    for (const bk::DumpSpec &d : options.dumps) bk::region_bytes(machine, d, false);
+    for (const bk::WatchSpec &w : options.watches) debugger.add_watch(w);
+    if (options.watch_stop) debugger.stop_on_watch();
+    std::ofstream trace_out;
+    if (options.trace_file) {
+        trace_out.open(*options.trace_file, std::ios::trunc);
+        if (!trace_out) throw std::runtime_error("cannot write " + *options.trace_file);
+    }
+    bk::Tracer tracer(machine, options.trace_file ? &trace_out : nullptr);
+    if (options.trace_calls) tracer.trace_calls();
+    for (const auto &[from, to] : options.trace_pc) tracer.trace_pc(from, to);
+    if (options.hits_file) tracer.count_hits();
+    auto ended = [&] { return g_stop != 0 || (sctrl && sctrl->deep_sleep()); };
+    if (options.gdb)
+        run_under_gdb(machine, profile, debugger, *options.gdb, options.gdb_wait, ended);
+    else
+        machine.scheduler().run_forever([&] { return ended() || debugger.should_stop(); });
     // The last bytes of a burst are not due yet.
     for (const auto &[name, endpoint] : endpoints)
         if (auto *uart = dynamic_cast<bk::Uart *>(machine.module(name))) uart->flush();
@@ -223,6 +353,38 @@ int run(int argc, char **argv) {
     // A stdio terminal may still be raw, where a newline does not return the
     // carriage.
     std::string report = bk::stop_report(profile, machine);
+    // The report starts with an empty line.
+    if (std::string reason = debugger.reason(); !reason.empty()) report.insert(1, "stopped: " + reason + "\n");
+    for (const auto &[addr, size] : options.show_mem) {
+        char head[64];
+        std::snprintf(head, sizeof head, "memory at 0x%08X, %u bytes\n", addr, size);
+        report += head + bk::hexdump(machine.bus().memory(), addr, size);
+    }
+    if (options.hits_file) {
+        std::ofstream hits(*options.hits_file, std::ios::trunc);
+        tracer.write_hits(hits);
+        hits.close();
+        report +=
+            hits ? "block counts written to " + *options.hits_file + "\n" : "cannot write " + *options.hits_file + "\n";
+    }
+    for (const bk::DumpSpec &d : options.dumps) {
+        const std::string what = d.region.empty() ? [&] {
+            char buf[48];
+            std::snprintf(buf, sizeof buf, "0x%08X, %u bytes", d.addr, d.size);
+            return std::string(buf);
+        }()
+                                                  : d.region;
+        try {
+            const std::vector<uint8_t> bytes = bk::region_bytes(machine, d);
+            std::ofstream              out(d.file, std::ios::binary | std::ios::trunc);
+            out.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            out.close();
+            if (!out) throw std::runtime_error("cannot write " + d.file);
+            report += "dump of " + what + " written to " + d.file + " (" + std::to_string(bytes.size()) + " bytes)\n";
+        } catch (const std::exception &e) {
+            report += "dump of " + what + " failed: " + e.what() + "\n";
+        }
+    }
     if (::isatty(STDERR_FILENO))
         for (size_t at = 0; (at = report.find('\n', at)) != std::string::npos; at += 2) report.insert(at, 1, '\r');
     std::cerr << report << std::flush;

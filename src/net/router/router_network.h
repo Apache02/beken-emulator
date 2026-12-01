@@ -25,7 +25,8 @@ class RouterNetwork : public WifiAir {
     // Throws ForwardError when a publish cannot be bound. DNS goes to
     // `dns_upstream`:`dns_port`, by default the host's resolver. Without
     // `internet` the router is not given the NAT: it still serves DHCP, ARP,
-    // ping and the publishes, but traffic beyond the LAN is dropped.
+    // ping and the publishes, but traffic beyond the LAN is dropped. `random`
+    // draws the access point's keys and nonces (see AccessPoint).
     RouterNetwork(ApConfig                  ap,
                   std::vector<Publish>      publishes,
                   AccessPoint::TunedChannel tuned,
@@ -33,7 +34,8 @@ class RouterNetwork : public WifiAir {
                   Network::WallClock        wall         = Network::steady_wall_ns,
                   std::optional<uint32_t>   dns_upstream = host_resolver(),
                   uint16_t                  dns_port     = Nat::kDnsPort,
-                  bool                      internet     = false);
+                  bool                      internet     = false,
+                  Authenticator::Random     random       = {});
     RouterNetwork(const RouterNetwork &)            = delete;
     RouterNetwork &operator=(const RouterNetwork &) = delete;
 
@@ -50,6 +52,11 @@ class RouterNetwork : public WifiAir {
         forwarder_.close();
         nat_.reset();
     }
+
+    // See Router::set_dns and Router::set_reverse; the NAT's sockets carry the
+    // forwarded ports with or without the internet.
+    void set_dns(DnsOverrides dns) { router_.set_dns(std::move(dns)); }
+    void set_reverse(std::vector<Router::Reverse> reverse) { router_.set_reverse(&nat_, std::move(reverse)); }
 
     // The publishes as bound, with the real host ports.
     const std::vector<Publish> &addresses() const { return forwarder_.addresses(); }

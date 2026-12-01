@@ -1,6 +1,7 @@
 #include "app/cli.h"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cctype>
 #include <optional>
 #include <string_view>
@@ -17,6 +18,36 @@ std::string name_prefix(const std::string &v) {
     for (size_t i = 0; i < eq; ++i)
         if (!std::isalnum(static_cast<unsigned char>(v[i])) && v[i] != '_') return {};
     return v.substr(0, eq);
+}
+
+// A dotted IPv4 address in host order.
+std::optional<uint32_t> parse_ipv4(const std::string &text) {
+    in_addr a{};
+    if (::inet_pton(AF_INET, text.c_str(), &a) != 1) return std::nullopt;
+    return ntohl(a.s_addr);
+}
+
+// A port 1-65535 in decimal.
+std::optional<uint16_t> parse_port(const std::string &text) {
+    if (text.empty() || text.size() > 5 ||
+        !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return std::nullopt;
+    const unsigned long v = std::stoul(text);
+    if (v == 0 || v > 65535) return std::nullopt;
+    return static_cast<uint16_t>(v);
+}
+
+// A number in decimal or in hex with 0x, up to `max`.
+uint64_t parse_number(const std::string &opt, const std::string &text, uint64_t max = 0xFFFFFFFF) {
+    const bool        hex    = text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X');
+    const std::string digits = hex ? text.substr(2) : text;
+    if (digits.empty() || digits.size() > 16 || !std::all_of(digits.begin(), digits.end(), [hex](char c) {
+            return hex ? std::isxdigit(static_cast<unsigned char>(c)) != 0 : (c >= '0' && c <= '9');
+        }))
+        throw CliError(opt + ": bad number '" + text + "'");
+    const uint64_t v = std::stoull(digits, nullptr, hex ? 16 : 10);
+    if (v > max) throw CliError(opt + ": " + text + " is too large");
+    return v;
 }
 
 } // namespace
@@ -80,6 +111,21 @@ std::string usage() {
            "  --wifi-password PASS The access point's WPA2-PSK passphrase (8-63\n"
            "                       characters); without it the network is open\n"
            "  --wifi-channel N     The access point's channel, 1-13 (default 1)\n"
+           "  --dns NAME=IP        Answer DNS queries for NAME (any case, `*` for every\n"
+           "                       name) with the IPv4 address IP, with or without\n"
+           "                       --wifi-internet; other names are relayed with it and\n"
+           "                       get NXDOMAIN without it. Every query is logged at\n"
+           "                       info (logger net.router); needs --wifi-ap; repeatable\n"
+           "  --reverse [tcp:|udp:]GUEST_PORT:HOST_IP:HOST_PORT\n"
+           "                       Carry the firmware's TCP connections (default) or UDP\n"
+           "                       datagrams to the gateway 10.0.2.2:GUEST_PORT to\n"
+           "                       HOST_IP:HOST_PORT from sockets of the emulator, loopback\n"
+           "                       included, with or without --wifi-internet: with\n"
+           "                       --dns NAME=10.0.2.2 a server on the host plays NAME's\n"
+           "                       server; needs --wifi-ap; repeatable\n"
+           "  --seed N             Draw the access point's WPA2 keys and nonces from a\n"
+           "                       generator seeded with N, so that runs repeat; needs\n"
+           "                       --wifi-ap\n"
            "  --wifi-internet      Let the firmware reach the internet through the router\n"
            "                       (NAT to the host's network); without it only the LAN,\n"
            "                       ping and published ports work; needs --wifi-ap\n"
@@ -91,6 +137,67 @@ std::string usage() {
            "                       (profile, flash and loads, memory, peripherals, network)\n"
            "                       and exit without running it\n"
            "  -h, --help           Show this help and exit\n"
+           "\n"
+           "Stopping (the run ends at the first condition met; numbers are decimal or\n"
+           "hex with 0x; the stop report then names the condition):\n"
+           "  --break ADDR, --stop-at ADDR\n"
+           "                       Stop before the instruction at ADDR runs (bit 0, the\n"
+           "                       Thumb bit, is ignored); repeatable\n"
+           "  --stop-after-ms N    Stop when N ms of device time have passed (checked\n"
+           "                       between slices of 1000 instructions)\n"
+           "  --stop-on-uart [NAME=]TEXT\n"
+           "                       Stop once the firmware has written the last byte of\n"
+           "                       TEXT to the UART module NAME (any UART without NAME):\n"
+           "                       a few instructions after that write, at the next\n"
+           "                       branch at the latest; the host may not have the bytes\n"
+           "                       yet. A TEXT with `=` needs NAME=; repeatable\n"
+           "  --show-mem ADDR:LEN  When the run ends, print LEN bytes (up to 1 MiB) of\n"
+           "                       RAM or of the flash window from ADDR as a hex dump;\n"
+           "                       peripheral registers are not read; repeatable\n"
+           "  --dump REGION:FILE, --dump ADDR:LEN:FILE\n"
+           "                       When the run ends, write to FILE: a RAM region of the\n"
+           "                       profile by name (RAM1, TCM, ...), a flash module by\n"
+           "                       name (FLASH: the physical contents with the CRC\n"
+           "                       bytes, as the _crc.bin files), NAME.logical (the data\n"
+           "                       bytes without CRC, decrypted, as the CPU sees them\n"
+           "                       through the flash window, the whole flash), or LEN\n"
+           "                       bytes (up to 16 MiB) of RAM or the flash window from\n"
+           "                       ADDR; repeatable\n"
+           "\n"
+           "Watching (each access a watch covers is a line of the logger `watch`):\n"
+           "  --watch (NAME|ADDR[:LEN])[:r|w|rw]\n"
+           "                       Log the reads (r), writes (w) or both (rw, default) of\n"
+           "                       LEN bytes from ADDR (default 4), of a RAM region of the\n"
+           "                       profile, of a module (all its ranges, a flash with its\n"
+           "                       window) or of MODULE.RANGE (SCTRL.regs, FLASH.xip):\n"
+           "                       peripheral registers, RAM, flash window reads with\n"
+           "                       their logical and physical address, DMA, and the\n"
+           "                       commands of a flash whose registers are watched, with\n"
+           "                       the FIFO words. A watch on RAM or the flash window\n"
+           "                       slows every load and store down; repeatable\n"
+           "  --watch-stop         Stop at the first access a watch logs, a few\n"
+           "                       instructions after it, at the next branch at the\n"
+           "                       latest\n"
+           "\n"
+           "Debugging with gdb (gdb-multiarch or arm-none-eabi-gdb: target remote :PORT):\n"
+           "  --gdb [HOST:]PORT    Serve the GDB remote protocol on HOST (127.0.0.1 by\n"
+           "                       default):PORT. A stop condition, a breakpoint or a\n"
+           "                       watchpoint halts the machine for the client instead\n"
+           "                       of ending the run, and with no client connected the\n"
+           "                       machine waits for one; device time stands still while\n"
+           "                       halted. Breakpoints, watchpoints, step, registers,\n"
+           "                       memory of RAM and the flash window; `monitor report`\n"
+           "                       prints the stop report\n"
+           "  --gdb-wait           Halt at reset until a client connects\n"
+           "\n"
+           "Tracing (each slows the run down):\n"
+           "  --trace-calls        Log calls (BL, BLX), returns (BX lr, POP {pc}, ...)\n"
+           "                       and exception entries, indented by call depth\n"
+           "  --trace-pc FROM:TO   Log every instruction run in [FROM, TO) with its\n"
+           "                       opcode; repeatable\n"
+           "  --trace-file FILE    Write the traces to FILE instead of the logger `trace`\n"
+           "  --hits FILE          When the run ends, write how many times each\n"
+           "                       translated block started: `0xADDRESS COUNT` lines\n"
            "\n"
            "Environment:\n"
            "  BKEMU_PROFILES       Directory with the profile files\n"
@@ -151,6 +258,129 @@ CliOptions parse_cli(int argc, char **argv) {
             o.wifi_internet = true;
         } else if (opt == "--print-config") {
             o.print_config = true;
+        } else if (opt == "--break" || opt == "--stop-at") {
+            o.breakpoints.push_back(static_cast<uint32_t>(parse_number(opt, value())));
+        } else if (opt == "--stop-after-ms") {
+            o.stop_after_ms = parse_number(opt, value(), 1'000'000'000'000ull);
+        } else if (opt == "--stop-on-uart") {
+            std::string v    = value();
+            std::string name = name_prefix(v);
+            std::string text = name.empty() ? v : v.substr(name.size() + 1);
+            if (text.empty()) throw CliError("--stop-on-uart needs [NAME=]TEXT");
+            o.stop_on_uart.emplace_back(std::move(name), std::move(text));
+        } else if (opt == "--show-mem") {
+            std::string v     = value();
+            auto        colon = v.find(':');
+            if (colon == std::string::npos) throw CliError("--show-mem needs ADDR:LEN");
+            uint32_t addr = static_cast<uint32_t>(parse_number(opt, v.substr(0, colon)));
+            uint32_t len  = static_cast<uint32_t>(parse_number(opt, v.substr(colon + 1), 0x100000));
+            if (len == 0) throw CliError("--show-mem needs a length of 1 or more");
+            o.show_mem.emplace_back(addr, len);
+        } else if (opt == "--dump") {
+            std::string v = value();
+            DumpSpec    d;
+            auto        colon = v.find(':');
+            if (colon == std::string::npos || colon == 0) throw CliError("--dump needs REGION:FILE or ADDR:LEN:FILE");
+            if (v[0] >= '0' && v[0] <= '9') {
+                auto second = v.find(':', colon + 1);
+                if (second == std::string::npos) throw CliError("--dump needs REGION:FILE or ADDR:LEN:FILE");
+                d.addr = static_cast<uint32_t>(parse_number(opt, v.substr(0, colon)));
+                d.size = static_cast<uint32_t>(parse_number(opt, v.substr(colon + 1, second - colon - 1), 0x1000000));
+                if (d.size == 0) throw CliError("--dump needs a length of 1 or more");
+                d.file = v.substr(second + 1);
+            } else {
+                d.region = v.substr(0, colon);
+                d.file   = v.substr(colon + 1);
+            }
+            if (d.file.empty()) throw CliError("--dump needs a file name");
+            o.dumps.push_back(std::move(d));
+        } else if (opt == "--watch") {
+            const std::string        v = value();
+            std::vector<std::string> parts;
+            for (size_t at = 0;;) {
+                size_t colon = v.find(':', at);
+                parts.push_back(v.substr(at, colon - at));
+                if (colon == std::string::npos) break;
+                at = colon + 1;
+            }
+            WatchSpec w;
+            if (parts.size() > 1 && (parts.back() == "r" || parts.back() == "w" || parts.back() == "rw")) {
+                w.read  = parts.back() != "w";
+                w.write = parts.back() != "r";
+                parts.pop_back();
+            }
+            const std::string usage_text = "--watch needs NAME or ADDR[:LEN], then optionally :r, :w or :rw";
+            if (parts[0].empty() || parts.size() > 2) throw CliError(usage_text);
+            if (parts[0][0] >= '0' && parts[0][0] <= '9') {
+                w.addr = static_cast<uint32_t>(parse_number(opt, parts[0]));
+                if (parts.size() == 2) w.size = static_cast<uint32_t>(parse_number(opt, parts[1]));
+                if (w.size == 0) throw CliError("--watch needs a length of 1 or more");
+            } else {
+                if (parts.size() != 1) throw CliError(usage_text);
+                w.name = parts[0];
+            }
+            o.watches.push_back(std::move(w));
+        } else if (opt == "--watch-stop") {
+            o.watch_stop = true;
+        } else if (opt == "--gdb") {
+            const std::string v     = value();
+            const auto        colon = v.rfind(':');
+            GdbAddress        g;
+            if (colon != std::string::npos) g.host = v.substr(0, colon);
+            const std::string port = colon == std::string::npos ? v : v.substr(colon + 1);
+            if (g.host.empty() || port.empty() || port.size() > 5 ||
+                !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; }) ||
+                std::stoul(port) == 0 || std::stoul(port) > 65535)
+                throw CliError("--gdb needs [HOST:]PORT with a port 1-65535");
+            g.port = static_cast<uint16_t>(std::stoul(port));
+            o.gdb  = std::move(g);
+        } else if (opt == "--gdb-wait") {
+            o.gdb_wait = true;
+        } else if (opt == "--dns") {
+            const std::string v  = value();
+            const auto        eq = v.rfind('=');
+            if (eq == std::string::npos || eq == 0) throw CliError("--dns needs NAME=IP");
+            auto ip = parse_ipv4(v.substr(eq + 1));
+            if (!ip) throw CliError("--dns needs NAME=IP with an IPv4 address");
+            o.dns.emplace_back(v.substr(0, eq), *ip);
+        } else if (opt == "--reverse") {
+            std::string         v = value();
+            CliOptions::Reverse r;
+            if (v.starts_with("udp:") || v.starts_with("tcp:")) {
+                r.udp = v.starts_with("udp:");
+                v     = v.substr(4);
+            }
+            const auto        first = v.find(':'), last = v.rfind(':');
+            const std::string bad = "--reverse needs [tcp:|udp:]GUEST_PORT:HOST_IP:HOST_PORT";
+            if (first == std::string::npos || first == last) throw CliError(bad);
+            auto guest = parse_port(v.substr(0, first));
+            auto host  = parse_ipv4(v.substr(first + 1, last - first - 1));
+            auto port  = parse_port(v.substr(last + 1));
+            if (!guest || !host || !port) throw CliError(bad);
+            r.guest_port = *guest;
+            r.host       = *host;
+            r.host_port  = *port;
+            for (const CliOptions::Reverse &e : o.reverse)
+                if (e.udp == r.udp && e.guest_port == r.guest_port)
+                    throw CliError("--reverse given twice for " + std::string(r.udp ? "udp" : "tcp") + " port " +
+                                   std::to_string(r.guest_port));
+            o.reverse.push_back(r);
+        } else if (opt == "--seed") {
+            o.seed = parse_number(opt, value(), UINT64_MAX);
+        } else if (opt == "--trace-calls") {
+            o.trace_calls = true;
+        } else if (opt == "--trace-pc") {
+            const std::string v     = value();
+            const auto        colon = v.find(':');
+            if (colon == std::string::npos) throw CliError("--trace-pc needs FROM:TO");
+            const uint32_t from = static_cast<uint32_t>(parse_number(opt, v.substr(0, colon)));
+            const uint32_t to   = static_cast<uint32_t>(parse_number(opt, v.substr(colon + 1)));
+            if (to <= from) throw CliError("--trace-pc needs FROM below TO");
+            o.trace_pc.emplace_back(from, to);
+        } else if (opt == "--trace-file" || opt == "--hits") {
+            std::string file = value();
+            if (file.empty()) throw CliError(opt + " needs a file name");
+            (opt == "--hits" ? o.hits_file : o.trace_file) = std::move(file);
         } else if (opt == "--wifi-channel") {
             std::string v = value();
             if (v.empty() || v.size() > 2 ||
@@ -219,6 +449,12 @@ CliOptions parse_cli(int argc, char **argv) {
     if (o.wifi_ap && o.ssid) throw CliError("--wifi-ap and --ssid exclude each other");
     if (o.pcap && !o.wifi_ap && !o.ssid && o.publish.empty())
         throw CliError("--pcap needs --wifi-ap, --ssid or --publish");
+    if (o.watch_stop && o.watches.empty()) throw CliError("--watch-stop needs a --watch");
+    if (o.gdb_wait && !o.gdb) throw CliError("--gdb-wait needs --gdb");
+    if (o.seed && !o.wifi_ap) throw CliError("--seed needs --wifi-ap");
+    if ((!o.dns.empty() || !o.reverse.empty()) && !o.wifi_ap) throw CliError("--dns and --reverse need --wifi-ap");
+    if (o.trace_file && !o.trace_calls && o.trace_pc.empty())
+        throw CliError("--trace-file needs --trace-calls or --trace-pc");
     return o;
 }
 

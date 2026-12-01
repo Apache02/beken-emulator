@@ -37,6 +37,9 @@ add_library(bk_core STATIC
         src/app/config_report.cpp
         src/app/stop_report.cpp
         src/app/endpoints.cpp
+        src/debug/debugger.cpp
+        src/debug/gdb.cpp
+        src/debug/tracer.cpp
         src/periph/ble_core.cpp
         src/periph/flash.cpp
         src/periph/flash_cipher.cpp
@@ -80,6 +83,7 @@ add_library(bk_core STATIC
         src/net/router/router_network.cpp
         src/net/router/nat.cpp
         src/net/router/resolver.cpp
+        src/net/router/dns.cpp
         "${CMAKE_CURRENT_BINARY_DIR}/generated/default_picture.cpp"
         src/periph/wdt.cpp)
 target_include_directories(bk_core PUBLIC src)
@@ -134,6 +138,11 @@ add_executable(unit_tests
         tests/unit/test_flash.cpp
         tests/unit/test_flash_cipher.cpp
         tests/unit/test_cpu.cpp
+        tests/unit/test_debugger.cpp
+        tests/unit/test_determinism.cpp
+        tests/unit/test_dns.cpp
+        tests/unit/test_gdb.cpp
+        tests/unit/test_tracer.cpp
         tests/unit/test_bus.cpp
         tests/unit/test_machine.cpp
         tests/unit/test_loader.cpp

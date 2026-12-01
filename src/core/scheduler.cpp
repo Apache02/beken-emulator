@@ -12,9 +12,10 @@ Scheduler::Scheduler(Cpu &cpu, uint32_t insns_per_us) : cpu_(cpu), insns_per_us_
 
 void Scheduler::add(Module *module) { modules_.push_back(module); }
 
-bool Scheduler::step() {
+bool Scheduler::step(uint32_t budget) {
     if (stopped_) return false;
-    auto [result, executed] = cpu_.run(kSlice);
+    paused_                 = false;
+    auto [result, executed] = cpu_.run(std::min(budget, kSlice));
     switch (result) {
         case RunResult::Stopped: stopped_ = true; return false;
         case RunResult::Idle: {
@@ -28,6 +29,7 @@ bool Scheduler::step() {
             now_ = std::max(now_, target ? *target : now_ + slice_ns());
             break;
         }
+        case RunResult::Paused: paused_ = true; [[fallthrough]];
         case RunResult::Budget: now_ += uint64_t{executed} * 1000 / insns_per_us_; break;
     }
     // A tick may reset the chip (watchdog expiry); module objects survive a
@@ -37,7 +39,10 @@ bool Scheduler::step() {
 }
 
 void Scheduler::run_forever(std::function<bool()> should_stop) {
-    while (!stopped_ && !(should_stop && should_stop())) step();
+    while (!stopped_ && !(should_stop && should_stop())) {
+        step();
+        if (paused_) return;
+    }
 }
 
 } // namespace bk

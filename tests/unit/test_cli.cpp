@@ -64,10 +64,230 @@ TEST_CASE("usage text lists every option") {
                                "--flash-mount [NAME=]FILE",
                                "--efuse FILE|HEX|key:W0,W1,W2,W3",
                                "--print-config",
+                               "--break ADDR, --stop-at ADDR",
+                               "--stop-after-ms N",
+                               "--stop-on-uart [NAME=]TEXT",
+                               "--show-mem ADDR:LEN",
+                               "--dump REGION:FILE, --dump ADDR:LEN:FILE",
+                               "--watch (NAME|ADDR[:LEN])[:r|w|rw]",
+                               "--watch-stop",
+                               "--gdb [HOST:]PORT",
+                               "--gdb-wait",
+                               "--seed N",
+                               "--dns NAME=IP",
+                               "--reverse [tcp:|udp:]GUEST_PORT:HOST_IP:HOST_PORT",
+                               "--trace-calls",
+                               "--trace-pc FROM:TO",
+                               "--trace-file FILE",
+                               "--hits FILE",
                                "-h, --help",
                                "BKEMU_PROFILES"})
         CHECK_MESSAGE(u.find(needle) != std::string::npos, needle);
     CHECK(u.back() == '\n');
+}
+
+TEST_CASE("cli stop conditions and show-mem") {
+    CliOptions o = parse({"BK7252",
+                          "--load",
+                          "app:a.bin",
+                          "--break",
+                          "0x10000",
+                          "--stop-at=4097",
+                          "--stop-after-ms",
+                          "250",
+                          "--stop-on-uart",
+                          "App verify failed!",
+                          "--stop-on-uart=UART2=boot",
+                          "--stop-on-uart",
+                          "a b=c",
+                          "--show-mem",
+                          "0x400000:0x40",
+                          "--show-mem",
+                          "16:8"});
+    CHECK(o.breakpoints == std::vector<uint32_t>{0x10000, 4097});
+    CHECK(o.stop_after_ms == 250u);
+    CHECK(o.stop_on_uart == std::vector<std::pair<std::string, std::string>>{
+                                {"",      "App verify failed!"},
+                                {"UART2", "boot"              },
+                                {"",      "a b=c"             }
+    });
+    CHECK(o.show_mem == std::vector<std::pair<uint32_t, uint32_t>>{
+                            {0x400000, 0x40},
+                            {16,       8   }
+    });
+}
+
+TEST_CASE("cli dump takes REGION:FILE or ADDR:LEN:FILE") {
+    CliOptions o = parse({"BK7252",
+                          "--load",
+                          "app:a.bin",
+                          "--dump",
+                          "FLASH.logical:out/flash.bin",
+                          "--dump=RAM1:c:\\ram.bin",
+                          "--dump",
+                          "0x400000:0x100:ram.bin"});
+    REQUIRE(o.dumps.size() == 3);
+    CHECK(o.dumps[0].region == "FLASH.logical");
+    CHECK(o.dumps[0].file == "out/flash.bin");
+    CHECK(o.dumps[1].region == "RAM1");
+    CHECK(o.dumps[1].file == "c:\\ram.bin");
+    CHECK(o.dumps[2].region.empty());
+    CHECK(o.dumps[2].addr == 0x400000);
+    CHECK(o.dumps[2].size == 0x100);
+    CHECK(o.dumps[2].file == "ram.bin");
+
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dump", "FLASH"}) ==
+          "--dump needs REGION:FILE or ADDR:LEN:FILE");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dump", "FLASH:"}) == "--dump needs a file name");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dump", "0x400000:f.bin"}) ==
+          "--dump needs REGION:FILE or ADDR:LEN:FILE");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dump", "0x400000:x:f.bin"}) == "--dump: bad number 'x'");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dump", "0x400000:0:f.bin"}) ==
+          "--dump needs a length of 1 or more");
+}
+
+TEST_CASE("cli watch takes NAME or ADDR[:LEN] with a mode") {
+    CliOptions o = parse({"BK7252",
+                          "--load",
+                          "app:a.bin",
+                          "--watch",
+                          "FLASH.regs",
+                          "--watch=SCTRL:w",
+                          "--watch",
+                          "0x400000",
+                          "--watch",
+                          "0x400000:16:r",
+                          "--watch-stop"});
+    REQUIRE(o.watches.size() == 4);
+    CHECK(o.watches[0].name == "FLASH.regs");
+    CHECK((o.watches[0].read && o.watches[0].write));
+    CHECK(o.watches[1].name == "SCTRL");
+    CHECK((!o.watches[1].read && o.watches[1].write));
+    CHECK(o.watches[2].addr == 0x400000);
+    CHECK(o.watches[2].size == 4);
+    CHECK(o.watches[3].size == 16);
+    CHECK((o.watches[3].read && !o.watches[3].write));
+    CHECK(o.watch_stop);
+
+    const std::string usage_text = "--watch needs NAME or ADDR[:LEN], then optionally :r, :w or :rw";
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--watch", "SCTRL:4"}) == usage_text);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--watch", "0x10:4:8"}) == usage_text);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--watch", ":r"}) == usage_text);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--watch", "0x10:0"}) == "--watch needs a length of 1 or more");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--watch-stop"}) == "--watch-stop needs a --watch");
+}
+
+TEST_CASE("cli gdb takes [HOST:]PORT; gdb-wait needs it") {
+    CliOptions o = parse({"BK7252", "--load", "app:a.bin", "--gdb", "3333", "--gdb-wait"});
+    REQUIRE(o.gdb);
+    CHECK(o.gdb->host == "127.0.0.1");
+    CHECK(o.gdb->port == 3333);
+    CHECK(o.gdb_wait);
+    o = parse({"BK7252", "--load", "app:a.bin", "--gdb=0.0.0.0:1234"});
+    CHECK(o.gdb->host == "0.0.0.0");
+    CHECK(o.gdb->port == 1234);
+    CHECK_FALSE(o.gdb_wait);
+
+    const std::string bad = "--gdb needs [HOST:]PORT with a port 1-65535";
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--gdb", "0"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--gdb", "65536"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--gdb", ":1234"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--gdb", "host:"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--gdb-wait"}) == "--gdb-wait needs --gdb");
+}
+
+TEST_CASE("cli seed needs the virtual access point") {
+    CHECK(parse({"BK7252", "--load", "app:a.bin", "--wifi-ap", "net", "--seed", "42"}).seed == 42u);
+    CHECK_FALSE(parse({"BK7252", "--load", "app:a.bin", "--wifi-ap", "net"}).seed);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--seed", "42"}) == "--seed needs --wifi-ap");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--wifi-ap", "n", "--seed", "x"}) == "--seed: bad number 'x'");
+}
+
+TEST_CASE("cli dns overrides and reverse forwards") {
+    CliOptions o = parse({"BK7252",
+                          "--load",
+                          "app:a.bin",
+                          "--wifi-ap",
+                          "net",
+                          "--dns",
+                          "v720.naxclow.com=10.0.2.2",
+                          "--dns=*=192.0.2.1",
+                          "--reverse",
+                          "80:127.0.0.1:8080",
+                          "--reverse",
+                          "udp:5683:192.168.1.5:15683",
+                          "--reverse",
+                          "tcp:443:127.0.0.1:8443"});
+    CHECK(o.dns == std::vector<std::pair<std::string, uint32_t>>{
+                       {"v720.naxclow.com", 0x0A000202},
+                       {"*",                0xC0000201}
+    });
+    REQUIRE(o.reverse.size() == 3);
+    CHECK_FALSE(o.reverse[0].udp);
+    CHECK(o.reverse[0].guest_port == 80);
+    CHECK(o.reverse[0].host == 0x7F000001);
+    CHECK(o.reverse[0].host_port == 8080);
+    CHECK(o.reverse[1].udp);
+    CHECK(o.reverse[1].guest_port == 5683);
+    CHECK(o.reverse[1].host == 0xC0A80105);
+    CHECK(o.reverse[1].host_port == 15683);
+    CHECK_FALSE(o.reverse[2].udp);
+
+    const std::string ap  = "--wifi-ap";
+    const std::string bad = "--reverse needs [tcp:|udp:]GUEST_PORT:HOST_IP:HOST_PORT";
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--dns", "x=10.0.2.2"}) == "--dns and --reverse need --wifi-ap");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", ap, "n", "--dns", "x"}) == "--dns needs NAME=IP");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", ap, "n", "--dns", "x=host"}) ==
+          "--dns needs NAME=IP with an IPv4 address");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", ap, "n", "--reverse", "80:8080"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", ap, "n", "--reverse", "0:127.0.0.1:1"}) == bad);
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", ap, "n", "--reverse", "80:localhost:1"}) == bad);
+    CHECK(error_of({"BK7252",
+                    "--load",
+                    "app:a.bin",
+                    ap,
+                    "n",
+                    "--reverse",
+                    "80:127.0.0.1:1",
+                    "--reverse",
+                    "tcp:80:127.0.0.1:2"}) == "--reverse given twice for tcp port 80");
+}
+
+TEST_CASE("cli tracing options") {
+    CliOptions o = parse({"BK7252",
+                          "--load",
+                          "app:a.bin",
+                          "--trace-calls",
+                          "--trace-pc",
+                          "0x9000:0x9100",
+                          "--trace-file",
+                          "t.txt",
+                          "--hits=h.txt"});
+    CHECK(o.trace_calls);
+    CHECK(o.trace_pc == std::vector<std::pair<uint32_t, uint32_t>>{
+                            {0x9000, 0x9100}
+    });
+    CHECK(o.trace_file == "t.txt");
+    CHECK(o.hits_file == "h.txt");
+
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--trace-pc", "0x10"}) == "--trace-pc needs FROM:TO");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--trace-pc", "0x10:0x10"}) == "--trace-pc needs FROM below TO");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--trace-file", "t.txt"}) ==
+          "--trace-file needs --trace-calls or --trace-pc");
+}
+
+TEST_CASE("cli stop condition errors") {
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--break", "0x"}) == "--break: bad number '0x'");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--break", "12z"}) == "--break: bad number '12z'");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--stop-at", "0x100000000"}) ==
+          "--stop-at: 0x100000000 is too large");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--stop-on-uart", "UART1="}) ==
+          "--stop-on-uart needs [NAME=]TEXT");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--show-mem", "0x400000"}) == "--show-mem needs ADDR:LEN");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--show-mem", "0x400000:0"}) ==
+          "--show-mem needs a length of 1 or more");
+    CHECK(error_of({"BK7252", "--load", "app:a.bin", "--show-mem", "0:0x100001"}) ==
+          "--show-mem: 0x100001 is too large");
 }
 
 TEST_CASE("cli print-config is a flag and still needs a profile and a load") {

@@ -81,6 +81,7 @@ void Uart::write(const std::string &, uint32_t offset, uint32_t, uint32_t value)
                 tx_.push_back(static_cast<uint8_t>(value & 0xFF));
             }
             latched_ |= kTxStopEnd;
+            if (tx_observer_) tx_observer_(static_cast<uint8_t>(value & 0xFF));
             break;
         }
         case kIntEnable: int_enable_ = value & 0xFF; break;

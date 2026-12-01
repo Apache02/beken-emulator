@@ -105,13 +105,23 @@ void Nat::dns_query(uint32_t guest, uint16_t guest_port, std::span<const uint8_t
     send_udp({guest_port, gateway_, kDnsPort}, guest, *dns_upstream_, dns_port_, query, now);
 }
 
-void Nat::tcp_out(uint32_t guest, uint32_t dst, const Tcp &segment, uint64_t now) {
+void Nat::udp_to_host(uint32_t                 guest,
+                      uint16_t                 guest_port,
+                      uint32_t                 dst,
+                      uint16_t                 dst_port,
+                      HostTarget               host,
+                      std::span<const uint8_t> data,
+                      uint64_t                 now) {
+    send_udp({guest_port, dst, dst_port}, guest, host.ip, host.port, data, now);
+}
+
+void Nat::tcp_out(uint32_t guest, uint32_t dst, const Tcp &segment, uint64_t now, std::optional<HostTarget> host) {
     now_ = now;
     const TcpKey key{segment.src_port, dst, segment.dst_port};
     auto         it = tcp_.find(key);
     if (it == tcp_.end()) {
         if ((segment.flags & (kTcpSyn | kTcpAck | kTcpRst)) == kTcpSyn)
-            open_tcp(key, guest, segment);
+            open_tcp(key, guest, segment, host.value_or(HostTarget{dst, segment.dst_port}));
         else
             refuse(guest, dst, segment);
         return;
@@ -147,22 +157,36 @@ void Nat::refuse(uint32_t guest, uint32_t dst, const Tcp &segment) {
     to_guest_(dst, kProtoTcp, build_tcp(dst, guest, rst));
 }
 
-void Nat::open_tcp(const TcpKey &key, uint32_t guest, const Tcp &syn) {
+void Nat::tell_forward(uint32_t dst, uint16_t port, HostTarget host, const char *protocol) {
+    if (!forwards_seen_.emplace(protocol, port).second) return;
+    log_.log(Level::Info,
+             std::format("firmware connects to {}:{} ({}), forwarded to {}:{}",
+                         dotted(dst),
+                         port,
+                         protocol,
+                         dotted(host.ip),
+                         host.port));
+}
+
+void Nat::open_tcp(const TcpKey &key, uint32_t guest, const Tcp &syn, HostTarget host) {
     const auto [guest_port, dst, dst_port] = key;
-    tell(dst, dst_port, "tcp");
+    if (host.ip == dst && host.port == dst_port)
+        tell(dst, dst_port, "tcp");
+    else
+        tell_forward(dst, dst_port, host, "tcp");
     int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
-        log_.log(Level::Debug, std::format("TCP to {}:{}: {}", dotted(dst), dst_port, std::strerror(errno)));
+        log_.log(Level::Debug, std::format("TCP to {}:{}: {}", dotted(host.ip), host.port, std::strerror(errno)));
         refuse(guest, dst, syn);
         return;
     }
     sockaddr_in sa{};
     sa.sin_family      = AF_INET;
-    sa.sin_port        = htons(dst_port);
-    sa.sin_addr.s_addr = htonl(dst);
+    sa.sin_port        = htons(host.port);
+    sa.sin_addr.s_addr = htonl(host.ip);
     const int rc       = ::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof sa);
     if (rc != 0 && errno != EINPROGRESS && errno != EINTR) {
-        log_.log(Level::Debug, std::format("TCP to {}:{}: {}", dotted(dst), dst_port, std::strerror(errno)));
+        log_.log(Level::Debug, std::format("TCP to {}:{}: {}", dotted(host.ip), host.port, std::strerror(errno)));
         ::close(fd);
         refuse(guest, dst, syn);
         return;
@@ -330,7 +354,9 @@ void Nat::send_udp(
             ::close(fd);
             return;
         }
-        if (!is_dns(key)) {
+        if (std::get<1>(key) != host && !is_dns(key)) {
+            tell_forward(std::get<1>(key), std::get<2>(key), HostTarget{host, host_port}, "udp");
+        } else if (!is_dns(key)) {
             tell(host, host_port, "udp");
         } else if (!dns_told_) {
             dns_told_ = true;

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -23,6 +24,9 @@ class Uart : public Module {
 
     // Non-owning; nullptr detaches.
     void attach(ByteEndpoint *endpoint) { endpoint_ = endpoint; }
+    // Called with every byte the firmware writes to the TX FIFO, at the write,
+    // whether or not an endpoint is attached; empty removes it.
+    void observe_tx(std::function<void(uint8_t)> observer) { tx_observer_ = std::move(observer); }
 
     std::string        name() const override { return name_; }
     std::vector<Range> ranges() const override {
@@ -49,17 +53,18 @@ class Uart : public Module {
     void     update_line();
     void     flush_tx();
 
-    std::string             name_;
-    const Clock            &clock_;
-    Line                    irq_;
-    ByteEndpoint           *endpoint_ = nullptr;
-    std::deque<uint8_t>     fifo_, backlog_;
-    uint32_t                fifo_config_ = 0, int_enable_ = 0, latched_ = 0;
-    std::array<uint32_t, 8> words_{};
-    uint64_t                last_tick_ = 0;
-    std::optional<uint64_t> stop_deadline_;
-    std::vector<uint8_t>    tx_;          // bytes waiting to go to the endpoint
-    std::optional<uint64_t> tx_deadline_; // when they go
+    std::string                  name_;
+    const Clock                 &clock_;
+    Line                         irq_;
+    ByteEndpoint                *endpoint_ = nullptr;
+    std::function<void(uint8_t)> tx_observer_;
+    std::deque<uint8_t>          fifo_, backlog_;
+    uint32_t                     fifo_config_ = 0, int_enable_ = 0, latched_ = 0;
+    std::array<uint32_t, 8>      words_{};
+    uint64_t                     last_tick_ = 0;
+    std::optional<uint64_t>      stop_deadline_;
+    std::vector<uint8_t>         tx_;          // bytes waiting to go to the endpoint
+    std::optional<uint64_t>      tx_deadline_; // when they go
 };
 
 } // namespace bk

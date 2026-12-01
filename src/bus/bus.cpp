@@ -271,6 +271,8 @@ std::vector<uint8_t> Bus::Master::read(uint32_t addr, uint32_t size) {
     uint64_t a = addr;
     while (size) {
         std::vector<uint8_t> chunk = bus_.read_chunk(static_cast<uint32_t>(a), size);
+        if (bus_.observer_)
+            bus_.observer_({static_cast<uint32_t>(a), static_cast<unsigned>(chunk.size()), 0, false, true, chunk});
         out.insert(out.end(), chunk.begin(), chunk.end());
         a += chunk.size();
         size -= static_cast<uint32_t>(chunk.size());
@@ -282,6 +284,8 @@ void Bus::Master::write(uint32_t addr, std::span<const uint8_t> data) {
     uint64_t a = addr;
     while (!data.empty()) {
         size_t n = bus_.write_chunk(static_cast<uint32_t>(a), data);
+        if (bus_.observer_)
+            bus_.observer_({static_cast<uint32_t>(a), static_cast<unsigned>(n), 0, true, true, data.first(n)});
         a += n;
         data = data.subspan(n);
     }
@@ -358,14 +362,19 @@ void Bus::write(uint32_t addr, unsigned size, uint32_t value) {
 }
 
 uint64_t Bus::mmio_read(uc_engine *, uint64_t offset, unsigned size, void *user) {
-    auto *m = static_cast<MmioMap *>(user);
-    return m->bus->read(m->base + static_cast<uint32_t>(offset), size);
+    auto          *m     = static_cast<MmioMap *>(user);
+    const uint32_t addr  = m->base + static_cast<uint32_t>(offset);
+    const uint32_t value = m->bus->read(addr, size);
+    if (m->bus->observer_) m->bus->observer_({addr, size, value, false, false, {}});
+    return value;
 }
 
 void Bus::mmio_write(uc_engine *, uint64_t offset, unsigned size, uint64_t value, void *user) {
     auto          *m    = static_cast<MmioMap *>(user);
     const uint32_t mask = size >= 4 ? 0xFFFFFFFFu : (1u << (8 * size)) - 1;
-    m->bus->write(m->base + static_cast<uint32_t>(offset), size, static_cast<uint32_t>(value) & mask);
+    const uint32_t addr = m->base + static_cast<uint32_t>(offset);
+    m->bus->write(addr, size, static_cast<uint32_t>(value) & mask);
+    if (m->bus->observer_) m->bus->observer_({addr, size, static_cast<uint32_t>(value) & mask, true, false, {}});
 }
 
 // ---- Mirrors ----
@@ -410,6 +419,7 @@ uint64_t Bus::mirror_read(uc_engine *, uint64_t offset, unsigned size, void *use
     uint64_t value = 0;
     for (unsigned i = 0; i < size; ++i)
         value |= uint64_t{m->bus->cpu_.mem_read(unmirror(*m, addr + i), 1)[0]} << (8 * i);
+    if (m->bus->observer_) m->bus->observer_({addr, size, static_cast<uint32_t>(value), false, false, {}});
     return value;
 }
 
@@ -425,6 +435,7 @@ void Bus::mirror_write(uc_engine *, uint64_t offset, unsigned size, uint64_t val
         // throw through Unicorn, and the region is mapped, so no check.
         uc_ctl_remove_cache(m->bus->cpu_.engine(), target, uint64_t{target} + 1);
     }
+    if (m->bus->observer_) m->bus->observer_({addr, size, static_cast<uint32_t>(value), true, false, {}});
 }
 
 // ---- Faults ----
@@ -548,6 +559,7 @@ bool Bus::demand_access(Demand &d, uint32_t addr, uint32_t size, bool fetch) {
         cpu_.request_restart();
     }
     d.pages[page_addr] = std::move(cached);
+    ++demand_maps_;
     return true;
 }
 

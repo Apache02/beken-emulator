@@ -141,9 +141,18 @@ void Cpu::on_intr(uc_engine *uc, uint32_t intno, void *user) {
 
 std::pair<RunResult, uint32_t> Cpu::run(uint32_t budget) {
     if (stopped_) return {RunResult::Stopped, 0};
+    breakpoint_hit_.reset();
+    // Asked for between runs.
+    if (paused_) {
+        paused_ = false;
+        return {RunResult::Paused, 0};
+    }
     take_pending(reg(Reg::PC));
     // Unicorn treats a count of 0 as "no limit", so an empty budget runs nothing.
     if (budget == 0) return {RunResult::Budget, 0};
+    const uint32_t first = reg(Reg::PC);
+    pass_breakpoint_.reset();
+    if (breakpoints_.count(first)) pass_breakpoint_ = first;
     if (skew_ != 0 && budget > 1 && masked_pending()) budget -= 1 + skew_ % (budget / 2);
     skew_ = 0;
 
@@ -168,6 +177,10 @@ std::pair<RunResult, uint32_t> Cpu::run(uint32_t budget) {
             // A SWI yields to a pending, unmasked interrupt: the interrupt returns
             // to the SWI, which then runs again.
             if (p.kind != Exc::Swi || !take_pending(p.pc)) enter_exception(p.kind, p.pc);
+            if (paused_) {
+                paused_ = false;
+                return {RunResult::Paused, budget};
+            }
             remaining -= kExceptionCost;
             if (remaining <= 0) return {RunResult::Budget, budget};
             continue;
@@ -177,7 +190,11 @@ std::pair<RunResult, uint32_t> Cpu::run(uint32_t budget) {
             restart_ = false;
             // Blocks translated before a new hook was installed would not call it.
             check(uc_ctl_flush_tb(uc_), "flush translation cache");
-            if (!stepping) continue;
+            if (!stepping && !paused_) continue;
+        }
+        if (paused_) {
+            paused_ = false;
+            return {RunResult::Paused, budget};
         }
         if (!stepping) break;
         --wake_steps_;
@@ -222,6 +239,52 @@ void Cpu::request_restart() {
 void Cpu::stop() {
     stopped_ = true;
     uc_emu_stop(uc_);
+}
+
+void Cpu::pause() {
+    paused_ = true;
+    uc_emu_stop(uc_);
+}
+
+void Cpu::on_block(uc_engine *uc, uint64_t, uint32_t, void *user) {
+    if (static_cast<Cpu *>(user)->paused_) uc_emu_stop(uc);
+}
+
+void Cpu::enable_access_pauses() {
+    if (block_hook_) return;
+    check(uc_hook_add(uc_, &block_hook_, UC_HOOK_BLOCK, reinterpret_cast<void *>(&Cpu::on_block), this, 1, 0),
+          "add block hook");
+    check(uc_ctl_flush_tb(uc_), "flush translation cache");
+}
+
+void Cpu::on_breakpoint(uc_engine *, uint64_t addr, uint32_t, void *user) {
+    auto          *self = static_cast<Cpu *>(user);
+    const uint32_t a    = static_cast<uint32_t>(addr);
+    if (self->pass_breakpoint_ == a) {
+        self->pass_breakpoint_.reset();
+        return;
+    }
+    self->breakpoint_hit_ = a;
+    self->pause();
+}
+
+void Cpu::add_breakpoint(uint32_t addr) {
+    addr &= ~1u;
+    if (breakpoints_.count(addr)) return;
+    uc_hook h = 0;
+    check(uc_hook_add(uc_, &h, UC_HOOK_CODE, reinterpret_cast<void *>(&Cpu::on_breakpoint), this, addr, addr),
+          "add breakpoint");
+    breakpoints_[addr] = h;
+    // Blocks translated before the hook existed would not call it.
+    check(uc_ctl_flush_tb(uc_), "flush translation cache");
+}
+
+void Cpu::remove_breakpoint(uint32_t addr) {
+    auto it = breakpoints_.find(addr & ~1u);
+    if (it == breakpoints_.end()) return;
+    check(uc_hook_del(uc_, it->second), "remove breakpoint");
+    breakpoints_.erase(it);
+    check(uc_ctl_flush_tb(uc_), "flush translation cache");
 }
 
 void Cpu::map_ram(uint32_t base, uint32_t size, bool executable) {

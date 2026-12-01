@@ -213,6 +213,26 @@ TEST_CASE("xip decrypts with the key from its source; the registers read the phy
     CHECK(f.flash.xip_read(0, 4) == 0x03020100);
 }
 
+TEST_CASE("logical contents are the data bytes of every block, decrypted, bad blocks included") {
+    const FlashKey tuya{0x510FB093, 0xA3CBEADC, 0x5993A17E, 0xC7ADEB03};
+    Fixture        f(34 * 3 + 5); // the 5 bytes past the last block are not data
+    f.flash.load(0, cat(cat(block(0x00), block(0x40, false)), block(0x80)));
+    std::vector<uint8_t> plain;
+    for (uint8_t first : {0x00, 0x40, 0x80})
+        for (int i = 0; i < 32; ++i) plain.push_back(static_cast<uint8_t>(first + i));
+    CHECK(f.flash.logical() == plain);
+
+    f.flash.set_key_source([&tuya] { return tuya; });
+    const FlashCipher    cipher(tuya);
+    std::vector<uint8_t> logical = f.flash.logical();
+    REQUIRE(logical.size() == 96);
+    for (uint32_t i = 0; i < 96; ++i)
+        CHECK(logical[i] == static_cast<uint8_t>(plain[i] ^ cipher.mask(i & ~3u) >> (8 * (i % 4))));
+    // What the window shows of a good block.
+    CHECK(f.flash.xip_read(64, 4) ==
+          static_cast<uint32_t>(logical[64] | logical[65] << 8 | logical[66] << 16 | logical[67] << 24));
+}
+
 TEST_CASE("bad crc block is bad span and read faults") {
     Fixture f;
     f.flash.load(0, cat(cat(block(0x00), block(0x40, false)), block(0x80)));

@@ -492,3 +492,74 @@ TEST_CASE("stop ends every later run") {
     CHECK(f.cpu.run(10) == Result{RunResult::Stopped, 0});
     CHECK(f.cpu.reg(Reg::R0) == 1);
 }
+
+TEST_CASE("pause from a code hook ends the run before that instruction, and the next run goes on") {
+    Fixture f;
+    f.put(0x100, mov_r0(1));
+    f.put(0x104, mov_r0(2));
+    f.put(0x108, b(0x108, 0x108));
+    int paused = 0;
+    f.on_code  = [&](uint64_t addr) {
+        if (addr == 0x104 && paused++ == 0) f.cpu.pause();
+    };
+    f.hook_code();
+    CHECK(f.cpu.run(10) == Result{RunResult::Paused, 10});
+    CHECK(f.cpu.reg(Reg::R0) == 1);
+    CHECK(f.pc() == 0x104);
+    CHECK(f.cpu.run(10) == Result{RunResult::Budget, 10});
+    CHECK(f.cpu.reg(Reg::R0) == 2);
+}
+
+TEST_CASE("pause between runs makes the next run return at once") {
+    Fixture f;
+    f.put(0x100, mov_r0(1));
+    f.cpu.pause();
+    CHECK(f.cpu.run(10) == Result{RunResult::Paused, 0});
+    CHECK(f.cpu.reg(Reg::R0) == 0);
+    CHECK(f.pc() == 0x100);
+}
+
+TEST_CASE("a breakpoint pauses before its instruction and is passed when the run starts there") {
+    Fixture f;
+    f.put(0x100, mov_r0(1));
+    f.put(0x104, kAddR0One);
+    f.put(0x108, b(0x108, 0x104));
+    f.cpu.add_breakpoint(0x104);
+    CHECK(f.cpu.run(100) == Result{RunResult::Paused, 100});
+    CHECK(f.cpu.breakpoint_hit() == 0x104u);
+    CHECK(f.pc() == 0x104);
+    CHECK(f.cpu.reg(Reg::R0) == 1);
+    // Starts at the breakpoint: runs it once and stops there the next time round.
+    CHECK(f.cpu.run(100) == Result{RunResult::Paused, 100});
+    CHECK(f.cpu.reg(Reg::R0) == 2);
+    CHECK(f.pc() == 0x104);
+
+    f.cpu.remove_breakpoint(0x104);
+    CHECK(f.cpu.run(100) == Result{RunResult::Budget, 100});
+    CHECK_FALSE(f.cpu.breakpoint_hit());
+    CHECK(f.cpu.reg(Reg::R0) > 2);
+}
+
+TEST_CASE("a breakpoint ignores the Thumb bit of its address") {
+    Fixture f;
+    f.put16(0x200, 0x2005); // movs r0, #5
+    f.put16(0x202, 0x3001); // adds r0, #1
+    f.put16(0x204, t_b(0x204, 0x204));
+    // A write of pc takes the state from its bit 0.
+    f.cpu.set_reg(Reg::PC, 0x201);
+    f.cpu.set_reg(Reg::CPSR, kSys | kT);
+    f.cpu.add_breakpoint(0x203);
+    CHECK(f.cpu.run(100) == Result{RunResult::Paused, 100});
+    CHECK(f.cpu.breakpoint_hit() == 0x202u);
+    CHECK(f.cpu.reg(Reg::R0) == 5);
+}
+
+TEST_CASE("a breakpoint added after the code was translated still stops it") {
+    Fixture f;
+    f.put(0x100, kAddR0One);
+    f.put(0x104, b(0x104, 0x100));
+    CHECK(f.cpu.run(100) == Result{RunResult::Budget, 100});
+    f.cpu.add_breakpoint(0x104);
+    CHECK(f.cpu.run(100).first == RunResult::Paused);
+    CHECK(f.pc() == 0x104);
+}

@@ -8,7 +8,9 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string>
 #include <tuple>
+#include <utility>
 
 #include "core/log.h"
 #include "net/packets.h"
@@ -58,9 +60,29 @@ class Nat {
                  uint64_t                 now_ns);
     // A query to the gateway's port 53, relayed to the upstream; the answer comes from gateway:53.
     void dns_query(uint32_t guest, uint16_t guest_port, std::span<const uint8_t> query, uint64_t now_ns);
-    // A TCP segment from the firmware to `dst` beyond the LAN. A SYN opens a
+    // Where a session's host socket goes when that is not the address the
+    // firmware talks to (`--reverse`: the gateway's port, made on a host's).
+    struct HostTarget {
+        uint32_t ip;
+        uint16_t port;
+    };
+    // A TCP segment from the firmware to `dst` beyond the LAN, or to `host`
+    // instead while the firmware's side speaks from `dst`. A SYN opens a
     // session; a segment for no session gets an RST.
-    void tcp_out(uint32_t guest, uint32_t dst, const packets::Tcp &segment, uint64_t now_ns);
+    void tcp_out(uint32_t                  guest,
+                 uint32_t                  dst,
+                 const packets::Tcp       &segment,
+                 uint64_t                  now_ns,
+                 std::optional<HostTarget> host = std::nullopt);
+    // A datagram from the firmware to `dst`:`dst_port` that goes to `host`;
+    // the answers come from `dst`:`dst_port`.
+    void udp_to_host(uint32_t                 guest,
+                     uint16_t                 guest_port,
+                     uint32_t                 dst,
+                     uint16_t                 dst_port,
+                     HostTarget               host,
+                     std::span<const uint8_t> data,
+                     uint64_t                 now_ns);
     // An ICMP echo request from the firmware to `dst` beyond the LAN, sent on
     // an unprivileged ICMP socket of the host; the echo reply goes back to the
     // firmware with its own identifier. The host must allow the process such a
@@ -127,7 +149,9 @@ class Nat {
     // One warning in all for an upstream that refuses DNS queries.
     void dns_refused();
 
-    void open_tcp(const TcpKey &key, uint32_t guest, const packets::Tcp &syn);
+    void open_tcp(const TcpKey &key, uint32_t guest, const packets::Tcp &syn, HostTarget host);
+    // The first session to each forwarded port, at INFO.
+    void tell_forward(uint32_t dst, uint16_t port, HostTarget host, const char *protocol);
     // RST to a segment from the firmware that has no flow to go to.
     void refuse(uint32_t guest, uint32_t dst, const packets::Tcp &segment);
     // The host connection is made: the SYN|ACK goes out.
@@ -151,6 +175,8 @@ class Nat {
     uint32_t next_iss_ = 0;
     // Remote addresses already reported at INFO, over TCP and UDP.
     std::set<uint32_t> seen_;
+    // Forwarded (protocol, port) already reported.
+    std::set<std::pair<std::string, uint16_t>> forwards_seen_;
     // The DNS relay's upstream is reported once.
     bool dns_told_ = false;
 };

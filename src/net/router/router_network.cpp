@@ -11,8 +11,9 @@ RouterNetwork::RouterNetwork(ApConfig                  ap,
                              Network::WallClock        wall,
                              std::optional<uint32_t>   dns_upstream,
                              uint16_t                  dns_port,
-                             bool                      internet)
-    : ap_(std::move(ap), std::move(tuned), Logger::get("net.ap")),
+                             bool                      internet,
+                             Authenticator::Random     random)
+    : ap_(std::move(ap), std::move(tuned), Logger::get("net.ap"), std::move(random)),
       router_(
           RouterConfig{}, [this](std::vector<uint8_t> frame) { ap_.send_ethernet(frame); }, Logger::get("net.router")),
       forwarder_(router_, publishes), nat_(

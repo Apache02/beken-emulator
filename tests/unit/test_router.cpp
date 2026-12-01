@@ -13,6 +13,7 @@
 
 #include "core/log.h"
 #include "net/packets.h"
+#include "net/router/dns.h"
 #include "net/router/nat.h"
 #include "net/router/router.h"
 
@@ -474,4 +475,192 @@ TEST_CASE("router: no traffic reaches the NAT before the lease") {
     f.fw(udp_frame(kRouter, kFw, kGuest, ip4(127, 0, 0, 1), 5000, remote.port, {1}));
     f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5000, 53, {1}));
     CHECK(nat.udp_sessions() == 0);
+}
+
+namespace {
+
+// A query for `name`, type A, recursion desired.
+Bytes dns_query(const std::string &name, uint16_t type = kDnsTypeA) {
+    Bytes  q     = {0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0};
+    size_t start = 0;
+    while (start <= name.size()) {
+        size_t dot = name.find('.', start);
+        if (dot == std::string::npos) dot = name.size();
+        q.push_back(uint8_t(dot - start));
+        q.insert(q.end(), name.begin() + ptrdiff_t(start), name.begin() + ptrdiff_t(dot));
+        start = dot + 1;
+    }
+    q.insert(q.end(), {0, uint8_t(type >> 8), uint8_t(type), 0, 1});
+    return q;
+}
+
+// The single DNS reply the router sent, from `server`:53 to guest port 5001.
+Bytes dns_reply(Fixture &f, uint32_t server) {
+    REQUIRE(f.out.size() == 1);
+    Sent s = parse_sent(f.out[0]);
+    CHECK(s.ip.src == server);
+    CHECK(s.ip.dst == kGuest);
+    auto udp = parse_udp(s.ip.src, s.ip.dst, s.ip.payload);
+    REQUIRE(udp);
+    CHECK(udp->src_port == 53);
+    CHECK(udp->dst_port == 5001);
+    f.out.clear();
+    return sub(udp->payload);
+}
+
+bool logged(const Fixture &f, const std::string &text) { return f.log.str().find(text) != std::string::npos; }
+
+} // namespace
+
+TEST_CASE("router: listed names are answered by the router, the rest get NXDOMAIN without the internet") {
+    Fixture      f;
+    DnsOverrides dns;
+    dns.add("v720.naxclow.com", kGateway);
+    f.router.set_dns(dns);
+    f.lease();
+
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5001, 53, dns_query("V720.naxclow.com")));
+    Bytes a = dns_reply(f, kGateway);
+    CHECK(a[3] == 0x80); // NOERROR
+    CHECK(a[7] == 1);    // one answer
+    CHECK(Bytes(a.end() - 4, a.end()) == Bytes{10, 0, 2, 2});
+    CHECK(logged(f, "DNS query v720.naxclow.com A -> 10.0.2.2 (override)"));
+
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5001, 53, dns_query("v720.naxclow.com", 28)));
+    Bytes aaaa = dns_reply(f, kGateway);
+    CHECK(aaaa[3] == 0x80);
+    CHECK(aaaa[7] == 0);
+    CHECK(logged(f, "DNS query v720.naxclow.com AAAA -> no such record (override)"));
+
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5001, 53, dns_query("other.example")));
+    Bytes nx = dns_reply(f, kGateway);
+    CHECK(nx[3] == 0x83);
+    CHECK(logged(f, "DNS query other.example A -> NXDOMAIN (no internet)"));
+
+    // A resolver the firmware names itself is answered from its address.
+    const uint32_t google = ip4(8, 8, 8, 8);
+    f.fw(udp_frame(kRouter, kFw, kGuest, google, 5001, 53, dns_query("v720.naxclow.com")));
+    Bytes from_google = dns_reply(f, google);
+    CHECK(Bytes(from_google.end() - 4, from_google.end()) == Bytes{10, 0, 2, 2});
+}
+
+TEST_CASE("router: with the internet, unlisted names are relayed and logged") {
+    Fixture f;
+    Peer    upstream;
+    Nat     nat([&](uint32_t                 src,
+                uint8_t                  protocol,
+                std::span<const uint8_t> payload) { return f.router.send_ip(src, protocol, payload); },
+            kGateway,
+            ip4(127, 0, 0, 1),
+            Logger::get("net.nat"),
+            upstream.port);
+    f.router.set_nat(&nat);
+    DnsOverrides dns;
+    dns.add("local.test", ip4(10, 0, 2, 2));
+    f.router.set_dns(dns);
+    f.lease();
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5001, 53, dns_query("example.com")));
+    CHECK(upstream.receive() == dns_query("example.com"));
+    CHECK(logged(f, "DNS query example.com A -> relayed"));
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 5001, 53, dns_query("local.test")));
+    CHECK(dns_reply(f, kGateway)[7] == 1);
+}
+
+TEST_CASE("router: without the internet each dropped destination and refused gateway port is logged once") {
+    Fixture f;
+    f.lease();
+    const uint32_t remote = ip4(203, 0, 113, 10);
+    for (int i = 0; i < 2; ++i) {
+        f.fw(tcp_frame(kGuest, remote, Tcp{5000, 443, 1000, 0, kTcpSyn, 4096, uint16_t(1460), {}}));
+        f.fw(udp_frame(kRouter, kFw, kGuest, remote, 5000, 123, {1}));
+        f.fw(build_ethernet(
+            kRouter, kFw, kEtherIpv4, build_ipv4(kGuest, remote, kProtoIcmp, 1, build_icmp_echo({false, 1, 1, {}}))));
+        f.fw(tcp_frame(kGuest, kGateway, Tcp{5000, 80, 1000, 0, kTcpSyn, 4096, uint16_t(1460), {}}));
+    }
+    const std::string log   = f.log.str();
+    auto              count = [&log](const std::string &text) {
+        size_t n = 0;
+        for (size_t at = 0; (at = log.find(text, at)) != std::string::npos; at += text.size()) ++n;
+        return n;
+    };
+    CHECK(count("firmware connects to 203.0.113.10:443 (tcp): dropped, no internet") == 1);
+    CHECK(count("firmware connects to 203.0.113.10:123 (udp): dropped, no internet") == 1);
+    CHECK(count("firmware reaches 203.0.113.10 (icmp): dropped, no internet") == 1);
+    CHECK(count("firmware connects to the gateway 10.0.2.2:80 (tcp): refused, nothing listens there") == 1);
+}
+
+TEST_CASE("router: a reversed gateway port carries UDP to a host address and back") {
+    Fixture f;
+    Peer    host;
+    Nat     nat([&](uint32_t                 src,
+                uint8_t                  protocol,
+                std::span<const uint8_t> payload) { return f.router.send_ip(src, protocol, payload); },
+            kGateway,
+            std::nullopt,
+            Logger::get("net.nat"));
+    f.router.set_reverse(&nat,
+                         {
+                             {true, 5683, ip4(127, 0, 0, 1), host.port}
+    });
+    f.lease();
+    f.fw(udp_frame(kRouter, kFw, kGuest, kGateway, 4000, 5683, {'h', 'i'}));
+    REQUIRE(host.receive() == Bytes{'h', 'i'});
+    host.answer({'o', 'k'});
+    for (int i = 0; i < 1000 && f.out.empty(); ++i) {
+        nat.poll(f.now);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(f.out.size() == 1);
+    Sent s   = parse_sent(f.out[0]);
+    auto udp = parse_udp(s.ip.src, s.ip.dst, s.ip.payload);
+    REQUIRE(udp);
+    CHECK(s.ip.src == kGateway);
+    CHECK(udp->src_port == 5683);
+    CHECK(udp->dst_port == 4000);
+    CHECK(sub(udp->payload) == Bytes{'o', 'k'});
+    CHECK(logged(f, "firmware connects to 10.0.2.2:5683 (udp), forwarded to 127.0.0.1:" + std::to_string(host.port)));
+}
+
+TEST_CASE("router: a reversed gateway port carries a TCP connection to a host listener") {
+    Fixture f;
+    Nat     nat([&](uint32_t                 src,
+                uint8_t                  protocol,
+                std::span<const uint8_t> payload) { return f.router.send_ip(src, protocol, payload); },
+            kGateway,
+            std::nullopt,
+            Logger::get("net.nat"));
+    int     listener = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    REQUIRE(listener >= 0);
+    sockaddr_in sa{};
+    sa.sin_family      = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    REQUIRE(::bind(listener, reinterpret_cast<sockaddr *>(&sa), sizeof sa) == 0);
+    REQUIRE(::listen(listener, 1) == 0);
+    socklen_t len = sizeof sa;
+    REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr *>(&sa), &len) == 0);
+    f.router.set_reverse(&nat,
+                         {
+                             {false, 80, ip4(127, 0, 0, 1), ntohs(sa.sin_port)}
+    });
+    f.lease();
+
+    f.fw(tcp_frame(kGuest, kGateway, Tcp{5000, 80, 1000, 0, kTcpSyn, 4096, uint16_t(1460), {}}));
+    CHECK(nat.tcp_sessions() == 1);
+    int conn = -1;
+    for (int i = 0; i < 1000 && (conn < 0 || f.out.empty()); ++i) {
+        if (conn < 0) conn = ::accept(listener, nullptr, nullptr);
+        nat.poll(f.now);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(conn >= 0);
+    REQUIRE(f.out.size() == 1);
+    Sent s      = parse_sent(f.out[0]);
+    auto synack = parse_tcp(s.ip.src, s.ip.dst, s.ip.payload);
+    REQUIRE(synack);
+    CHECK(s.ip.src == kGateway);
+    CHECK(synack->src_port == 80);
+    CHECK(synack->flags == (kTcpSyn | kTcpAck));
+    CHECK(synack->ack == 1001);
+    ::close(conn);
+    ::close(listener);
 }
